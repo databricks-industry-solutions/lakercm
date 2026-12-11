@@ -107,9 +107,11 @@ class FakeRequest:
 class FakeUpload:
     def __init__(self, data: bytes):
         self._data = data
+        self.sizes = []
 
-    async def read(self) -> bytes:
-        return self._data
+    async def read(self, size: int = -1) -> bytes:
+        self.sizes.append(size)
+        return self._data if size < 0 else self._data[:size]
 
 
 def _wav(n_data_bytes: int = 64) -> bytes:
@@ -177,6 +179,16 @@ class TranscribeRouteTests(unittest.TestCase):
                     route.transcribe(FakeRequest(), audio=FakeUpload(big), seq_id=0)
                 )
         self.assertEqual(ctx.exception.status_code, 413)
+
+    def test_the_body_is_read_only_up_to_the_cap(self) -> None:
+        # One byte past MAX_BYTES is enough to refuse it; the rest of an
+        # oversized body is never read into memory.
+        upload = FakeUpload(_wav(route.MAX_BYTES * 2))
+        with patch.object(route, "transcribe_audio", AsyncMock(return_value="x")):
+            with self.assertRaises(route.HTTPException) as ctx:
+                self._run(route.transcribe(FakeRequest(), audio=upload, seq_id=0))
+        self.assertEqual(ctx.exception.status_code, 413)
+        self.assertEqual(upload.sizes, [route.MAX_BYTES + 1])
 
     def test_403_demo_identity(self) -> None:
         with patch.object(route, "transcribe_audio", AsyncMock(return_value="x")):

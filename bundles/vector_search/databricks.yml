@@ -1,21 +1,19 @@
 # =============================================================================
 # LakeRCM — Vector Search bundle
 # =============================================================================
-# The payer-policy Vector Search endpoint + DELTA_SYNC index that backs the
-# agent's `search_payer_policy` retriever tool — the tool whose RETRIEVER span
-# finally lets the already-registered `RetrievalGroundedness` judge score live
-# traffic (it returns None without one).
+# The payer-policy Vector Search endpoint + DELTA_SYNC index that used to back
+# the agent's `search_payer_policy` retriever tool. That tool moved onto
+# Lakebase (public.policy_chunks, seeded by the apps bundle's policy_corpus
+# step), and every reader was retired, so nothing reads, creates or syncs
+# them any more. They still cost money on dev, staging and prod.
 #
-# Like the lakebase and reference_data bundles, this deploys ZERO terraform
-# resources: Vector Search endpoints and indexes are not DAB resource types. Its
-# real job is the RUNTIME provisioning step the orchestrator runs as a
-# post-deploy hook (scripts/deploy_all.py -> bundle_registry:
-# vector_search.post += vector_index), which shells out to
-# scripts/create_vector_index.py.
-#
-# Ordering: AFTER reference_data (the index syncs from ref_payer_policy, which
-# that bundle's seed creates) and BEFORE apps (the agent tool queries the
-# index). Provisioning is best-effort — see the script's docstring.
+# Current state: the bundle declares the existing endpoint and index
+# (resources/vector_search.yml, on the direct engine's vector_search_endpoints
+# and vector_search_indexes types), and its vs_bind pre step
+# (scripts/vs_bind.py) binds them into this bundle's state before the deploy,
+# so the deploy changes nothing. The next step removes them through that
+# state (the index, then the endpoint), and a later step removes vs_bind and
+# this bundle. No API delete, no unbind, no bundle destroy.
 #
 # No external artifact files → no sync.paths override.
 # =============================================================================

@@ -20,12 +20,6 @@ from typing import Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Depends, Query
 from databricks.sdk import WorkspaceClient
-from databricks.sdk.service.sql import (
-    Disposition,
-    Format,
-    StatementParameterListItem,
-    StatementState,
-)
 
 from schemas import (
     AnalyticsSummaryResponse,
@@ -39,19 +33,32 @@ from schemas import (
 )
 from dependencies import get_workspace_client, resolve_user_identity
 from config import settings
+from services import offload, preview_warehouse_fault, warehouse
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/analytics")
 
-_POLL_INTERVAL_S = 1.0
-_POLL_DEADLINE_S = 90.0
 _REVIEWERS_TTL_S = 60.0
 
 # Distinct-reviewer cache: _get_reviewer_raw_ids fires on every filtered
 # summary/trend/recent-reviews call, so a dashboard interaction would
 # otherwise re-run the same DISTINCT query several times per second.
 _reviewers_cache: Dict[str, object] = {"ts": 0.0, "values": []}
+
+# What a failed analytics call returns. The route's own wording only: the
+# exception or the warehouse's error message (which can carry a SQL statement,
+# a table name or a host) goes to the server log with its traceback, never to
+# the response body.
+WAREHOUSE_QUERY_FAILED_DETAIL = "Warehouse query failed; see the app logs"
+# The 503 a ValueError gets (in practice config.get_warehouse_id() finding no
+# SQL warehouse configured). Its message stays in the log.
+ANALYTICS_UNAVAILABLE_DETAIL = "Analytics is unavailable; see the app logs"
+
+
+def _failed_detail(what: str) -> str:
+    """The 500 detail of a route: "Failed to get <what>", no exception text."""
+    return f"Failed to get {what}; see the app logs"
 
 
 def _qualified(table: str) -> str:
@@ -71,50 +78,26 @@ def _execute_warehouse_query(
     """
     warehouse_id = settings.get_warehouse_id()
 
-    parameters = None
-    if params:
-        parameters = [
-            StatementParameterListItem(name=k, value=v, type="STRING")
-            for k, v in params.items()
-        ]
-
-    # format/disposition are pinned, NOT left to the warehouse default. A
-    # Lakehouse//RT (REALTIME) warehouse defaults to an ARROW_STREAM
-    # `result.attachment`, where `result.data_array` is None — so the parse
-    # below silently returned [] and every analytics endpoint reported zeros
-    # while the tables held data (verified live on the dev RT warehouse:
-    # row_count=1, data_array=None). A PRO warehouse defaulted to inline JSON,
-    # which is why this only broke after the analytics reads moved to RT.
-    response = workspace_client.statement_execution.execute_statement(
-        warehouse_id=warehouse_id,
-        statement=query,
-        parameters=parameters,
-        wait_timeout="30s",
-        format=Format.JSON_ARRAY,
-        disposition=Disposition.INLINE,
-    )
-
-    deadline = time.monotonic() + _POLL_DEADLINE_S
-    while response.status and response.status.state in (
-        StatementState.PENDING,
-        StatementState.RUNNING,
-    ):
-        if time.monotonic() > deadline:
-            raise HTTPException(status_code=504, detail="Warehouse query timed out")
-        time.sleep(_POLL_INTERVAL_S)
-        response = workspace_client.statement_execution.get_statement(
-            response.statement_id
+    # format/disposition are pinned, NOT left to the warehouse default
+    # (services/warehouse.run_statement). A Lakehouse//RT (REALTIME) warehouse
+    # defaults to an ARROW_STREAM `result.attachment`, where
+    # `result.data_array` is None — so the parse below silently returned [] and
+    # every analytics endpoint reported zeros while the tables held data
+    # (verified live on the dev RT warehouse: row_count=1, data_array=None).
+    # Runs on offload's warehouse pool (every route below hands its whole sync
+    # section to run_warehouse). The deadline, the polls, the cancel and the
+    # stop on a request that's gone are run_statement's.
+    try:
+        response = warehouse.run_statement(
+            workspace_client, warehouse_id, query, params, tag="analytics"
         )
-
-    if not response.status or response.status.state != StatementState.SUCCEEDED:
-        error_msg = (
-            response.status.error.message
-            if response.status and response.status.error
-            else f"state={response.status.state if response.status else 'unknown'}"
-        )
-        raise HTTPException(
-            status_code=500, detail=f"Warehouse query failed: {error_msg}"
-        )
+    except warehouse.WarehouseTimeout:
+        raise HTTPException(status_code=504, detail=warehouse.TIMED_OUT_DETAIL)
+    except warehouse.WarehouseReadError as exc:
+        # The warehouse's message (it can name catalogs and tables) goes to
+        # the log only.
+        logger.error("%s", exc)
+        raise HTTPException(status_code=500, detail=WAREHOUSE_QUERY_FAILED_DETAIL)
 
     if not response.result:
         return []
@@ -206,6 +189,11 @@ async def get_reviewer_list(
     workspace_client: WorkspaceClient = Depends(get_workspace_client),
 ):
     """List distinct reviewers, resolved to display names."""
+    return await offload.run_warehouse(_reviewer_list, workspace_client)
+
+
+def _reviewer_list(workspace_client: WorkspaceClient) -> ReviewerListResponse:
+    """get_reviewer_list's sync section, SCIM lookups included."""
     try:
         raw_ids = _warehouse_distinct_reviewers(workspace_client)
         # Resolve and deduplicate: multiple raw IDs (numeric + email) may
@@ -230,11 +218,9 @@ async def get_reviewer_list(
         return ReviewerListResponse(reviewers=options)
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error("Failed to get reviewer list: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to get reviewer list: {str(e)}"
-        )
+    except Exception:
+        logger.exception("Failed to get reviewer list")
+        raise HTTPException(status_code=500, detail=_failed_detail("reviewer list"))
 
 
 @router.get("/summary", response_model=AnalyticsSummaryResponse)
@@ -243,6 +229,13 @@ async def get_analytics_summary(
     workspace_client: WorkspaceClient = Depends(get_workspace_client),
 ):
     """Aggregate accuracy summary from the review_metrics metric view."""
+    return await offload.run_warehouse(_analytics_summary, workspace_client, reviewer)
+
+
+def _analytics_summary(
+    workspace_client: WorkspaceClient, reviewer: Optional[str]
+) -> AnalyticsSummaryResponse:
+    """get_analytics_summary's sync section."""
     try:
         params: Dict[str, str] = {}
         where = ""
@@ -325,13 +318,12 @@ async def get_analytics_summary(
 
     except HTTPException:
         raise
-    except ValueError as e:
-        raise HTTPException(status_code=503, detail=str(e))
-    except Exception as e:
-        logger.error("Failed to get analytics summary: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to get analytics summary: {str(e)}"
-        )
+    except ValueError:
+        logger.exception("Analytics summary unavailable")
+        raise HTTPException(status_code=503, detail=ANALYTICS_UNAVAILABLE_DETAIL)
+    except Exception:
+        logger.exception("Failed to get analytics summary")
+        raise HTTPException(status_code=500, detail=_failed_detail("analytics summary"))
 
 
 def _duration_stats(row: Optional[dict]) -> dict:
@@ -375,6 +367,11 @@ async def get_processing_metrics(
     first human review). One round-trip; both facts already exclude
     soft-deleted documents.
     """
+    return await offload.run_warehouse(_processing_metrics, workspace_client)
+
+
+def _processing_metrics(workspace_client: WorkspaceClient) -> ProcessingMetricsResponse:
+    """get_processing_metrics' sync section."""
     try:
         query = f"""
             SELECT
@@ -396,6 +393,10 @@ async def get_processing_metrics(
             FROM {_qualified("fact_review")}
             WHERE NOT is_automated
         """
+        # Off everywhere but a preview slot armed for the deadline's live proof
+        # (services/preview_warehouse_fault.py); the only statement it
+        # can change.
+        query = preview_warehouse_fault.processing_metrics_statement(query)
         rows = _execute_warehouse_query(workspace_client, query)
         by_kind = {row.get("kind"): row for row in rows}
         return ProcessingMetricsResponse(
@@ -404,10 +405,10 @@ async def get_processing_metrics(
         )
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error("Failed to get processing metrics: %s", e, exc_info=True)
+    except Exception:
+        logger.exception("Failed to get processing metrics")
         raise HTTPException(
-            status_code=500, detail=f"Failed to get processing metrics: {str(e)}"
+            status_code=500, detail=_failed_detail("processing metrics")
         )
 
 
@@ -421,6 +422,13 @@ async def get_analytics_trend(
     Month buckets are computed at query time in the metric view — nothing is
     materialized at month grain.
     """
+    return await offload.run_warehouse(_analytics_trend, workspace_client, reviewer)
+
+
+def _analytics_trend(
+    workspace_client: WorkspaceClient, reviewer: Optional[str]
+) -> AnalyticsTrendResponse:
+    """get_analytics_trend's sync section."""
     try:
         params: Dict[str, str] = {}
         reviewer_clause = ""
@@ -474,13 +482,12 @@ async def get_analytics_trend(
 
     except HTTPException:
         raise
-    except ValueError as e:
-        raise HTTPException(status_code=503, detail=str(e))
-    except Exception as e:
-        logger.error("Failed to get analytics trend: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to get analytics trend: {str(e)}"
-        )
+    except ValueError:
+        logger.exception("Analytics trend unavailable")
+        raise HTTPException(status_code=503, detail=ANALYTICS_UNAVAILABLE_DETAIL)
+    except Exception:
+        logger.exception("Failed to get analytics trend")
+        raise HTTPException(status_code=500, detail=_failed_detail("analytics trend"))
 
 
 @router.get("/recent-reviews", response_model=RecentReviewsResponse)
@@ -501,6 +508,33 @@ async def get_recent_reviews(
     rows carry their contract shape: 'auto-<doc>' id, '<automated>' reviewer,
     'correct' verdict).
     """
+    return await offload.run_warehouse(
+        _recent_reviews,
+        workspace_client,
+        reviewer=reviewer,
+        verdict=verdict,
+        date_from=date_from,
+        date_to=date_to,
+        search=search,
+        include_automated=include_automated,
+        limit=limit,
+        offset=offset,
+    )
+
+
+def _recent_reviews(
+    workspace_client: WorkspaceClient,
+    *,
+    reviewer: Optional[str],
+    verdict: Optional[str],
+    date_from: Optional[str],
+    date_to: Optional[str],
+    search: Optional[str],
+    include_automated: bool,
+    limit: int,
+    offset: int,
+) -> RecentReviewsResponse:
+    """get_recent_reviews' sync section, SCIM lookups included."""
     try:
         params: Dict[str, str] = {}
         conditions: List[str] = []
@@ -583,8 +617,6 @@ async def get_recent_reviews(
         )
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error("Failed to get recent reviews: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to get recent reviews: {str(e)}"
-        )
+    except Exception:
+        logger.exception("Failed to get recent reviews")
+        raise HTTPException(status_code=500, detail=_failed_detail("recent reviews"))

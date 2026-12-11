@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 workspace_client: Optional[WorkspaceClient] = None
 lakercm_db: Optional[LakeRCMDatabase] = None
 lakebase_monitor = None  # type: ignore  # services.lakebase_monitor.LakebaseMonitor
+ingest_poll = None  # type: ignore  # services.ingest_poll.IngestPoll
 
 # Set at startup (main.py lifespan): whether the transcription FM endpoint is
 # reachable. Surfaced via /api/me so the frontend can disable the mic button
@@ -58,7 +59,8 @@ def resolve_user_identity(raw_id: str) -> dict:
                 "display_name": user.display_name,
             }
         else:
-            safe = raw_id.replace('"', '\\"')
+            # SCIM filter string: backslash first, then the quote (RFC 7644 3.4.2.2).
+            safe = raw_id.replace("\\", "\\\\").replace('"', '\\"')
             users = list(
                 workspace_client.users.list(filter=f'userName eq "{safe}"', count=1)
             )

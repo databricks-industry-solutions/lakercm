@@ -111,6 +111,13 @@ targets:
             schema: ${var.lakercm_schema}
             name: analytics_pipeline_events_dev
 
+  # staging copies prod's block (see documents_pipeline.yml).
+  staging:
+    resources:
+      pipelines:
+        review_analytics_pipeline:
+          development: false
+
   prod:
     resources:
       pipelines:

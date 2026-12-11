@@ -37,6 +37,13 @@ import re
 from dataclasses import dataclass, field
 
 from denial_code_content import CARC_RULES
+
+# The fictional identifiers live in identifiers.py, shared with the EHR
+# generator (ehrgen.py), and stay importable from here under their old names.
+from identifiers import fictional_npi, surrogate_key
+from identifiers import is_valid_npi  # noqa: F401 - re-exported
+from identifiers import member_id as _member_id
+from identifiers import npi_check_digit as _npi_check_digit  # noqa: F401
 from payer_policy_content import FICTIONAL_PAYERS, POLICIES
 from seed_reference_data import CPT_HCPCS_ROWS, ICD10_ROWS
 
@@ -103,6 +110,12 @@ DEFAULT_MIX: dict[str, float] = {
     "lab_results": 0.1,
     "clinical_notes": 0.15,
 }
+# The share of documents that carry a deliberate problem (a QUIRK) and so wait
+# for a person: the good-to-bad mix, with DEFAULT_MIX the type mix. The one
+# place it is written down. build_scenarios defaults to it, and the notebook and
+# the scheduled job pass nothing, so the daily batch uses it without a copy that
+# could drift.
+DEFAULT_REVIEW_SHARE = 0.3
 
 # Procedure-code categories (seed_reference_data.CPT_HCPCS_ROWS) that fit a
 # document not built around a policy; other types draw from every category.
@@ -135,10 +148,21 @@ QUIRKS = ("non_billable_code", "malformed_code")
 # this is deterministic rather than a draw, which is why the malformed share
 # rises as the non-billable one falls.
 _OTHER_QUIRKS = tuple(q for q in QUIRKS if q != "non_billable_code")
-# OCR-style mistakes the reference sets can't contain: a letter O for a zero,
-# and a truncated CPT code.
+# Malformed codes the reference sets can't contain: a stray trailing digit on a
+# diagnosis code that has no subcodes (J44.9 is a leaf), and a truncated CPT
+# code.
+#
+# NO OCR LOOKALIKES (O/0, I/1/l, S/5, B/8, Z/2, G/6), and that is load-bearing.
+# This list used to plant 'I1O' (letter O for the zero) for I10. On dev,
+# ai_parse_document read the printed O as a zero in 19 of 20 such documents: the
+# parsed text said 'I10', extraction and validation faithfully carried a valid
+# code, and the document auto-verified. A planted defect that the parser
+# silently repairs doesn't test routing. It tests the parser. So no lookalike
+# substitution may turn a planted code into a real one (test_synthetic_docgen
+# checks this with gold_extraction_fidelity's fold), and the diagnosis code has
+# no lookalike glyph at all: J44.9 is the only seed code without one.
 MALFORMED_CODES = (
-    ("I1O", "Essential (primary) hypertension"),
+    ("J44.97", "Chronic obstructive pulmonary disease, unspecified"),
     ("9921", "Office/outpatient visit, established patient"),
 )
 # The real code each corruption came from. Recorded in the manifest as
@@ -148,7 +172,7 @@ MALFORMED_CODES = (
 # than as a third tuple element: MALFORMED_CODES entries are used directly as
 # (code, description) pairs in the printed code lists.
 MALFORMED_TRUE_CODE = {
-    "I1O": "I10",  # letter O read for the zero
+    "J44.97": "J44.9",  # a stray trailing digit; J44.9 has no subcodes
     "9921": "99213",  # truncated; the description is the low-complexity visit
 }
 
@@ -273,32 +297,6 @@ class Scenario:
         return {k: v for k, v in out.items() if v not in (None, "", [])}
 
 
-def fictional_npi(rng: random.Random) -> str:
-    """A 10-digit NPI-shaped id whose check digit is deliberately wrong.
-
-    Real NPIs end in a Luhn check digit computed over "80840" + the first nine
-    digits. Using any other final digit guarantees the id belongs to nobody.
-    """
-    body = "1" + "".join(str(rng.randrange(10)) for _ in range(8))
-    return body + str((_npi_check_digit(body) + 1) % 10)
-
-
-def _npi_check_digit(first_nine: str) -> int:
-    digits = [int(d) for d in "80840" + first_nine]
-    total = 0
-    for i, d in enumerate(reversed(digits)):
-        if i % 2 == 0:
-            d *= 2
-            if d > 9:
-                d -= 9
-        total += d
-    return (10 - total % 10) % 10
-
-
-def is_valid_npi(npi: str) -> bool:
-    return len(npi) == 10 and npi.isdigit() and _npi_check_digit(npi[:9]) == int(npi[9])
-
-
 def _street_address(fake) -> str:
     """A street address in one of the 50 states or DC, with a ZIP from that state.
 
@@ -324,11 +322,6 @@ _REFERENCE_NOTE = re.compile(r"\s*\((?=[^)]*\b(?:billable|parent code)\b)[^)]*\)
 def _plain(description: str) -> str:
     """A code description as a clinic or payer would print it."""
     return _REFERENCE_NOTE.sub("", description).strip()
-
-
-def _member_id(payer: str, rng: random.Random) -> str:
-    letters = "".join(ch for ch in payer.upper() if ch.isalpha())[:3]
-    return f"{letters}{rng.randrange(10**8, 10**9)}"
 
 
 # Reason text for a CARC whose standard description the denial coder's keyword
@@ -527,7 +520,7 @@ def build_scenarios(
     count: int,
     *,
     seed: int,
-    review_share: float = 0.3,
+    review_share: float = DEFAULT_REVIEW_SHARE,
     mix: dict[str, float] | None = None,
     today: dt.date | None = None,
     id_prefix: str = "synthetic",
@@ -600,7 +593,7 @@ def build_scenarios(
             # derived from an identifier is pseudonymisation, not
             # de-identification -- and this key is what the knowledge graph
             # carries, where no patient identifier may appear.
-            "patient_key": f"pt-{rng.getrandbits(48):012x}",
+            "patient_key": surrogate_key("pt", rng),
             # One condition threaded through the patient's documents, so their
             # graph neighbourhoods genuinely overlap on a DiagnosisCode node
             # rather than merely sharing a patient label.
@@ -614,7 +607,7 @@ def build_scenarios(
         idxs = sorted(
             episodes[key], key=lambda i: _LIFECYCLE_RANK.get(slot_types[i], 9)
         )
-        episode_key = f"ep-{rng.getrandbits(48):012x}"
+        episode_key = surrogate_key("ep", rng)
         start = today - dt.timedelta(days=rng.randint(20, 90))
         day = 0
         for seq, i in enumerate(idxs):
@@ -827,7 +820,9 @@ def build_messages(scenario: Scenario) -> list[dict]:
             "author: a clinician for referrals, requests and notes, the health plan for "
             "denials and explanations of benefits, the laboratory for lab reports. "
             "Refer to the patient, provider, clinic and payer by the names in `facts`. "
-            "Mention every diagnosis and procedure code where it naturally belongs. Add "
+            "Mention every diagnosis and procedure code where it naturally belongs, "
+            "written exactly as `facts` gives it, character for character: never "
+            "correct a code that looks wrong. Add "
             "the concrete, clinically plausible detail a real document carries, "
             "consistent with the codes: how long symptoms have lasted, treatments "
             "already tried, examination findings, vital signs, lab values with their "

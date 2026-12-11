@@ -2,7 +2,7 @@
 # LakeRCM — Unity AI Gateway bundle
 # =============================================================================
 # Owns the per-tier Unity AI Gateway model services for complexity-tiered model
-# routing (docs/complexity-tiered-model-routing.md).
+# routing (agent_app/agent/routing.py).
 #
 # WHY ITS OWN BUNDLE, AND WHY `engine: direct`
 #   `model_services` is a DIRECT-DEPLOYMENT-ENGINE-ONLY resource type. On the
@@ -28,11 +28,10 @@
 #   plus `databricks bundle deployment migrate`), these two resources could fold
 #   back into bundles/apps and regain a real dependency edge.
 #
-# IN THE DEPLOY PATH FOR DEV ONLY: scripts/bundle_registry.py registers this
-# bundle with targets=("dev",), so it deploys dev's own model services
-# (resources/agent_llm.yml, the non-routed blend; resources/model_services.yml,
-# the routing tiers) and never runs for prod, whose blend is terraform-managed
-# (infra/ai_gateway) and whose tiers wait on the routing eval.
+# EVERY TARGET GETS THE BLEND, ONLY DEV GETS THE TIERS: resources/agent_llm.yml
+# (the non-routed blend) is declared for every target, while
+# resources/model_services.yml declares the routing tiers under `targets.dev`,
+# because prod's wait on the routing eval.
 #
 # No external artifact files -> no sync.paths override.
 # =============================================================================

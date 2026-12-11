@@ -341,6 +341,9 @@
   --success-600: oklch(0.78 0.16 145);
   --warning-50:  oklch(0.36 0.11 70 / 0.20);
   --warning-500: oklch(0.78 0.16 70);
+  /* Text on --warning-bg. The light value (--warning-600, #8a4b00) is 2.49:1
+     on the dark --warning-bg; this is 12.18:1 over the chat surface. */
+  --warning-fg: oklch(0.92 0.13 70);
   --error-50:   oklch(0.34 0.13 25 / 0.20);
   --error-500:  oklch(0.72 0.18 25);
 }

@@ -35,7 +35,7 @@ from dependencies import (
     get_current_user_email,
 )
 from config import settings
-from services import hold_reasons
+from services import hold_reasons, offload
 from services import review_proposals as rp
 from services.pipeline_trigger import trigger_analytics_pipeline
 from services.remediation import (
@@ -43,9 +43,23 @@ from services.remediation import (
     NOT_RESOLVABLE,
     remediate_document,
 )
-from services.warehouse import WarehouseReadError
+from services.warehouse import TIMED_OUT_DETAIL, WarehouseReadError, WarehouseTimeout
 
 logger = logging.getLogger(__name__)
+
+# What a failed gold read returns. The route's own wording
+# only: the warehouse's message can name catalogs and tables, so it goes to
+# the server log, never the body (as routes/analytics.py does).
+REMEDIATION_UNAVAILABLE_DETAIL = "Remediation unavailable; see the app logs"
+HOLD_REASONS_UNAVAILABLE_DETAIL = "Hold reasons unavailable; see the app logs"
+# Any other failure building remediation: the same 500 as before, fixed text
+# . An SDK error from the submit carries the warehouse's words.
+REMEDIATION_FAILED_DETAIL = "Failed to build remediation; see the app logs"
+# The Lakebase-only routes' 500s: the same codes, fixed text.
+# A psycopg error names the host, the role or the table; it goes to the log.
+LIST_PROPOSALS_FAILED_DETAIL = "Failed to list proposals; see the app logs"
+RECORD_PROPOSAL_FAILED_DETAIL = "Failed to record proposal; see the app logs"
+SET_DISPOSITION_FAILED_DETAIL = "Failed to set disposition; see the app logs"
 
 router = APIRouter(prefix="/api")
 
@@ -56,8 +70,10 @@ _REVIEWER_DISPOSITIONS = frozenset({"accepted", "modified", "rejected"})
 _VALID_RESOLUTIONS = frozenset({"deterministic", "needs_judgment", NOT_RESOLVABLE})
 
 
-def _document_or_404(db, document_id: str) -> dict:
-    document = db.get_document_by_id(document_id)
+async def _document_or_404(db, document_id: str) -> dict:
+    # Off the event loop, on offload's DB pool. A full pool raises
+    # offload.Busy: a 503 + Retry-After.
+    document = await offload.run_db(db.get_document_by_id, document_id)
     if not document:
         raise HTTPException(status_code=404, detail="Document not found")
     return document
@@ -79,19 +95,22 @@ async def get_document_remediation(
     ``is_held=false`` and no items rather than 404 — the pane calls this for
     whatever is open.
     """
-    document = _document_or_404(db, document_id)
+    document = await _document_or_404(db, document_id)
     document_path = document.get("file_path") or ""
     if not document_path:
         return DocumentRemediationResponse(document_id=document_id, is_held=False)
 
     try:
         warehouse_id = settings.get_warehouse_id()
-        reasons, codes = rp.fetch_flagged_items(
-            workspace_client, warehouse_id, document_path
+        # Both reads run on offload's warehouse pool, off the event loop.
+        reasons, codes = await offload.run_warehouse(
+            rp.fetch_flagged_items, workspace_client, warehouse_id, document_path
         )
         if not reasons:
             return DocumentRemediationResponse(document_id=document_id, is_held=False)
-        terminology = rp.load_terminology(workspace_client, warehouse_id)
+        terminology = await offload.run_warehouse(
+            rp.load_terminology, workspace_client, warehouse_id
+        )
         from services.remediation import remediate_document
 
         items = remediate_document(reasons, codes, terminology)
@@ -101,20 +120,27 @@ async def get_document_remediation(
             review_reasons=reasons,
             items=[RemediationItem(**item.as_dict()) for item in items],
         )
+    except WarehouseTimeout:
+        raise HTTPException(status_code=504, detail=TIMED_OUT_DETAIL)
     except WarehouseReadError as e:
         # The gold tier is the only source for which code was flagged. Say so
         # rather than returning an empty shortlist, which would read as "no fix
         # is available" — the opposite of "we could not look".
         logger.warning("remediation read failed for %s: %s", document_id, e)
-        raise HTTPException(
-            status_code=503,
-            detail=f"Remediation unavailable: {e}",
-        )
+        raise HTTPException(status_code=503, detail=REMEDIATION_UNAVAILABLE_DETAIL)
+    except HTTPException:
+        # offload.Busy: the pool is full; its 503 + Retry-After goes as is.
+        raise
     except Exception as e:
-        logger.error("Failed to build remediation: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to build remediation: {str(e)}"
+        # The warehouse reads here go through run_statement, tagged
+        # path=warehouse_rows; the log line names it so query.history can.
+        logger.error(
+            "Failed to build remediation for %s (warehouse_rows): %s",
+            document_id,
+            e,
+            exc_info=True,
         )
+        raise HTTPException(status_code=500, detail=REMEDIATION_FAILED_DETAIL)
 
 
 @router.get(
@@ -145,7 +171,7 @@ async def get_document_hold_reasons(
       check" and "nothing to report" render identically for an advisory, and a
       503 would error every document the moment the analytics pipeline lagged.
     """
-    document = _document_or_404(db, document_id)
+    document = await _document_or_404(db, document_id)
     document_path = document.get("file_path") or ""
     threshold = settings.auto_verdict_threshold
 
@@ -159,13 +185,18 @@ async def get_document_hold_reasons(
         )
 
     warehouse_id = settings.get_warehouse_id()
+    # Every read below runs on offload's warehouse pool, off the event loop. A
+    # full pool (offload.Busy) is a 503 + Retry-After for the blocking read and
+    # is handled like that read's other failures for the rest.
     try:
-        routing = rp.fetch_routing_decision(
-            workspace_client, warehouse_id, document_path
+        routing = await offload.run_warehouse(
+            rp.fetch_routing_decision, workspace_client, warehouse_id, document_path
         )
+    except WarehouseTimeout:
+        raise HTTPException(status_code=504, detail=TIMED_OUT_DETAIL)
     except WarehouseReadError as e:
         logger.warning("hold-reasons read failed for %s: %s", document_id, e)
-        raise HTTPException(status_code=503, detail=f"Hold reasons unavailable: {e}")
+        raise HTTPException(status_code=503, detail=HOLD_REASONS_UNAVAILABLE_DETAIL)
 
     if routing is None:
         # No gold row at all: the document has not been through the pipeline, so
@@ -185,11 +216,13 @@ async def get_document_hold_reasons(
     # it would be a warehouse round trip that cannot change the answer.
     if any(r in REMEDIABLE_REASONS for r in reasons):
         try:
-            terminology = rp.load_terminology(workspace_client, warehouse_id)
+            terminology = await offload.run_warehouse(
+                rp.load_terminology, workspace_client, warehouse_id
+            )
             remediations = remediate_document(
                 reasons, routing["validated_codes"], terminology
             )
-        except WarehouseReadError as e:
+        except (WarehouseReadError, offload.Busy) as e:
             # The reason is already known; only the candidate fixes are missing.
             # Report the reason without them rather than 503 the whole answer.
             logger.warning("terminology unavailable for %s: %s", document_id, e)
@@ -197,11 +230,11 @@ async def get_document_hold_reasons(
     degraded: list[str] = []
     uncaptured = fidelity = None
     try:
-        uncaptured = rp.fetch_uncaptured_codes(
-            workspace_client, warehouse_id, document_path
+        uncaptured = await offload.run_warehouse(
+            rp.fetch_uncaptured_codes, workspace_client, warehouse_id, document_path
         )
-        fidelity = rp.fetch_extraction_fidelity(
-            workspace_client, warehouse_id, document_path
+        fidelity = await offload.run_warehouse(
+            rp.fetch_extraction_fidelity, workspace_client, warehouse_id, document_path
         )
     except Exception as e:  # noqa: BLE001 - advisory only; see the docstring
         logger.info("advisory lookups failed for %s: %s", document_id, e)
@@ -279,7 +312,7 @@ async def get_document_fidelity(
     """
     empty = DocumentFidelityResponse(document_id=document_id)
     try:
-        document = _document_or_404(db, document_id)
+        document = await _document_or_404(db, document_id)
     except HTTPException:
         raise
     document_path = document.get("file_path") or ""
@@ -287,8 +320,13 @@ async def get_document_fidelity(
         return empty
 
     try:
-        finding = rp.fetch_extraction_fidelity(
-            workspace_client, settings.get_warehouse_id(), document_path
+        # Off the event loop, on offload's warehouse pool. A full pool
+        # (offload.Busy) is no badge, like any other failure here.
+        finding = await offload.run_warehouse(
+            rp.fetch_extraction_fidelity,
+            workspace_client,
+            settings.get_warehouse_id(),
+            document_path,
         )
     except Exception as e:  # noqa: BLE001 - advisory badge; see the docstring
         logger.info("fidelity lookup failed for %s: %s", document_id, e)
@@ -318,18 +356,26 @@ async def list_document_proposals(
     Withheld (control-slice) proposals are excluded: showing one would put the
     document in both arms of the comparison it exists to support.
     """
-    _document_or_404(db, document_id)
+    await _document_or_404(db, document_id)
     try:
-        rows = db.list_review_proposals(document_id, include_withheld=False)
+        rows = await offload.run_db(
+            db.list_review_proposals, document_id, include_withheld=False
+        )
         return ReviewProposalListResponse(
             document_id=document_id,
             proposals=[ReviewProposal(**row) for row in rows],
         )
+    except HTTPException:
+        # offload.Busy: the pool is full; its 503 + Retry-After goes as is.
+        raise
     except Exception as e:
-        logger.error("Failed to list proposals: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to list proposals: {str(e)}"
+        logger.error(
+            "GET /api/documents/%s/proposals failed: %s",
+            document_id,
+            e,
+            exc_info=True,
         )
+        raise HTTPException(status_code=500, detail=LIST_PROPOSALS_FAILED_DETAIL)
 
 
 @router.post(
@@ -348,7 +394,7 @@ async def create_document_proposal(
     the reviewer ignores or rejects is still counted. Counting only the
     approved ones would make the acceptance rate 100% by construction.
     """
-    _document_or_404(db, document_id)
+    await _document_or_404(db, document_id)
 
     if submission.resolution not in _VALID_RESOLUTIONS:
         raise HTTPException(
@@ -368,11 +414,14 @@ async def create_document_proposal(
             f"'{NOT_RESOLVABLE}'",
         )
 
-    try:
+    def write():
         # One pending card per target: a second proposal for the same field
         # supersedes the first rather than queueing a rival Approve button.
-        db.supersede_pending_proposals(document_id, submission.correction_key)
-        row = db.insert_review_proposal(
+        # The supersede and the insert are one transaction behind the target's
+        # advisory lock (lakehouse_db), because run_db's threads run two
+        # creates for one target at once: as two separate statements, both
+        # could supersede before either inserted, leaving two pending.
+        return db.insert_review_proposal(
             document_id=document_id,
             review_reason=submission.review_reason,
             resolution=submission.resolution,
@@ -385,13 +434,24 @@ async def create_document_proposal(
             candidates=[c.model_dump() for c in submission.candidates],
             model=submission.model,
             withheld=False,
+            supersede_pending=True,
         )
+
+    try:
+        # One hop on offload's DB pool, off the event loop.
+        row = await offload.run_db(write)
         return ReviewProposal(**row)
+    except HTTPException:
+        # offload.Busy: the pool is full; its 503 + Retry-After goes as is.
+        raise
     except Exception as e:
-        logger.error("Failed to record proposal: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to record proposal: {str(e)}"
+        logger.error(
+            "POST /api/documents/%s/proposals failed: %s",
+            document_id,
+            e,
+            exc_info=True,
         )
+        raise HTTPException(status_code=500, detail=RECORD_PROPOSAL_FAILED_DETAIL)
 
 
 @router.patch("/proposals/{proposal_id}", response_model=ReviewProposal)
@@ -425,17 +485,22 @@ async def set_proposal_disposition(
 
     user_email = get_current_user_email(request)
     try:
-        row = db.set_proposal_disposition(
+        # Off the event loop, on offload's DB pool.
+        row = await offload.run_db(
+            db.set_proposal_disposition,
             proposal_id=proposal_id,
             disposition=submission.disposition,
             disposition_by=user_email,
             human_value=submission.human_value,
         )
+    except HTTPException:
+        # offload.Busy: the pool is full; its 503 + Retry-After goes as is.
+        raise
     except Exception as e:
-        logger.error("Failed to set disposition: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to set disposition: {str(e)}"
+        logger.error(
+            "PATCH /api/proposals/%s failed: %s", proposal_id, e, exc_info=True
         )
+        raise HTTPException(status_code=500, detail=SET_DISPOSITION_FAILED_DETAIL)
     if not row:
         # Either the id is unknown or it has already been dispositioned. Both
         # are 409 rather than 404: the second Approve click is the common case,

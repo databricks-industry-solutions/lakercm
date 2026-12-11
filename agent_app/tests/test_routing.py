@@ -63,6 +63,16 @@ class _FakeStore:
         self.data[(tuple(namespace), key)] = _Item(dict(value))
 
 
+_LIMIT_DEFAULTS = dict(
+    agent_max_tokens_low=2000,
+    agent_max_tokens_med=4000,
+    agent_max_tokens_high=8000,
+    agent_llm_timeout_low=90.0,
+    agent_llm_timeout_med=120.0,
+    agent_llm_timeout_high=180.0,
+)
+
+
 def _install_stubs() -> None:
     cfg = types.ModuleType("config")
     cfg.settings = types.SimpleNamespace(
@@ -81,6 +91,7 @@ def _install_stubs() -> None:
         effort_med="medium",
         effort_high="high",
         agent_llm_effort="high",
+        **_LIMIT_DEFAULTS,
     )
     sys.modules["config"] = cfg
 
@@ -212,6 +223,45 @@ class TierMapTests(unittest.TestCase):
 
     def test_bad_tier_defaults_to_med(self):
         self.assertEqual(routing.tier_to_endpoint_effort("nonsense"), (None, "medium"))
+
+
+class TierLimitTests(unittest.TestCase):
+    """routing.tier_llm_limits: the per-tier output cap and timeout."""
+
+    def tearDown(self):
+        routing.settings.llm_endpoint_low = ""
+        for name, value in _LIMIT_DEFAULTS.items():
+            setattr(routing.settings, name, value)
+
+    def test_each_tier_gets_its_own_cap_and_timeout(self):
+        routing.settings.llm_endpoint_low = "svc-low"
+        self.assertEqual(routing.tier_llm_limits("low"), (2000, 90.0))
+        self.assertEqual(routing.tier_llm_limits("med"), (4000, 120.0))
+        self.assertEqual(routing.tier_llm_limits("high"), (8000, 180.0))
+
+    def test_low_without_its_own_service_gets_meds_limits(self):
+        # Same rule as its effort: LOW resolves exactly like MED, so the two
+        # share one graph and that graph has one cap.
+        self.assertEqual(routing.tier_llm_limits("low"), routing.tier_llm_limits("med"))
+
+    def test_an_unrouted_call_gets_highs_limits(self):
+        # Routing off runs at agent_llm_effort (high by default).
+        self.assertEqual(routing.tier_llm_limits(None), (8000, 180.0))
+
+    def test_a_bad_tier_gets_meds_limits(self):
+        self.assertEqual(routing.tier_llm_limits("nonsense"), (4000, 120.0))
+
+    def test_the_settings_drive_the_values(self):
+        routing.settings.agent_max_tokens_high = 12000
+        routing.settings.agent_llm_timeout_high = 240.0
+        self.assertEqual(routing.tier_llm_limits("high"), (12000, 240.0))
+
+    def test_a_broken_value_falls_back_to_the_tier_default(self):
+        # Never back to a flat 2000 for high because of one bad env var.
+        for bad in (0, -1, "nonsense", None):
+            routing.settings.agent_max_tokens_high = bad
+            routing.settings.agent_llm_timeout_high = bad
+            self.assertEqual(routing.tier_llm_limits("high"), (8000, 180.0), bad)
 
 
 class ClassifyTests(unittest.TestCase):

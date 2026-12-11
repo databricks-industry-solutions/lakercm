@@ -22,16 +22,19 @@ from alembic.config import Config as AlembicConfig
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse
 from databricks.sdk import WorkspaceClient
 
 import dependencies
 from dependencies import resolve_user_identity
 from config import settings
+from services import conversation_durability, ingest_poll, offload, policy_corpus
+from services.frontend_files import frontend_response
 from services.lakehouse_db import LakeRCMDatabase
 from services.admin_auth import is_admin_for_request
 from services.lakebase_monitor import LakebaseMonitor
 from services.otel_fastapi import instrument_fastapi
+from services.usage_tracking import add_usage_tracking
 
 from routes import (
     health,
@@ -50,6 +53,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# The routes' Lakebase calls run on offload's DB pool: one thread per pooled
+# connection. Set before serving, before its first call.
+offload.size_db_pool(settings.db_pool_max_connections)
+
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
 
@@ -58,6 +65,10 @@ def _run_alembic_upgrade():
     _boot(f"alembic config path: {MIGRATIONS_DIR / 'alembic.ini'}")
     cfg = AlembicConfig(str(MIGRATIONS_DIR / "alembic.ini"))
     cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
+    # Keep the app's own logging. Without this, env.py applies alembic.ini's
+    # logging config, which drops the root logger to WARN and disables every
+    # logger the app's modules created at import (migrations/env.py).
+    cfg.attributes["configure_logger"] = False
     _boot("calling alembic_command.upgrade(head)")
     alembic_command.upgrade(cfg, "head")
     _boot("alembic_command.upgrade returned")
@@ -81,6 +92,18 @@ async def lifespan(app: FastAPI):
         _run_alembic_upgrade()
         _boot("step 3: alembic complete")
 
+        # The agent's payer-policy corpus on this branch, right
+        # after Alembic created public.policy_chunks. Loads only when the
+        # revision isn't current, waits at most policy_corpus.BOOT_TIMEOUT_S and
+        # never raises: a failure shows in /health's policy_corpus block and
+        # the reviewer keeps serving. Slots included.
+        policy = policy_corpus.run_at_boot(dependencies.workspace_client)
+        _boot(
+            f"step 3b: policy corpus {policy.get('state')} "
+            f"(status {policy.get('status')}, error_class "
+            f"{policy.get('error_class')})"
+        )
+
         _boot("step 4: init LakeRCMDatabase")
         dependencies.lakercm_db = LakeRCMDatabase(
             workspace_client=dependencies.workspace_client
@@ -94,6 +117,16 @@ async def lifespan(app: FastAPI):
         )
         dependencies.lakebase_monitor.start()
         _boot("step 5: lakebase_monitor started")
+
+        # The safety net that ingests files dropped straight into the input
+        # volume. Jobs and Files API only, never Lakebase; off on a slot.
+        dependencies.ingest_poll = ingest_poll.from_settings(
+            dependencies.workspace_client,
+            settings,
+            on_preview_slot=documents.on_preview_slot(),
+        )
+        dependencies.ingest_poll.start()
+        _boot(f"step 5b: ingest poll {dependencies.ingest_poll.status()}")
 
         # Resolve agent app URL from name. The bundle template injects
         # LAKERCM_AGENT_APP_NAME (a stable identifier); the URL is a
@@ -154,6 +187,14 @@ async def lifespan(app: FastAPI):
     yield
 
     logger.info("Shutting down LakeRCM Backend...")
+    # Returns at once: queued offloaded calls are dropped, running ones are
+    # told to stop (services/offload.py). Never blocks the loop.
+    offload.shutdown()
+    try:
+        if dependencies.ingest_poll:
+            await dependencies.ingest_poll.stop()
+    except Exception as e:
+        logger.error("Error stopping the ingest poll: %s", e, exc_info=True)
     try:
         if dependencies.lakebase_monitor:
             await dependencies.lakebase_monitor.stop()
@@ -204,6 +245,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Page-load usage reports (services/usage_tracking.py); a no-op outside
+# Databricks Apps.
+add_usage_tracking(app)
 
 app.include_router(health.router, tags=["Health"])
 app.include_router(documents.router, tags=["Documents"])
@@ -272,6 +316,15 @@ def _trace_link_metadata() -> dict[str, str]:
     return _TRACE_LINK_META
 
 
+def _me_lookups(raw: str, request: Request) -> tuple[dict, dict, bool]:
+    """/api/me's blocking part: (identity, trace link metadata, is_admin)."""
+    return (
+        resolve_user_identity(raw),
+        _trace_link_metadata(),
+        is_admin_for_request(request),
+    )
+
+
 @app.get("/api/me", tags=["User"])
 async def get_current_user(request: Request):
     """Return the currently authenticated user's identity."""
@@ -281,17 +334,27 @@ async def get_current_user(request: Request):
         or request.headers.get("x-forwarded-user")
         or "demo@example.com"
     )
-    identity = resolve_user_identity(raw)
-    trace_link = _trace_link_metadata()
+    # A SCIM lookup, the experiment lookup and the admin check, each cached
+    # after its first call: off the event loop, on offload's SDK pool. The
+    # admin check is unchanged and still runs as the signed-in user, on their
+    # own forwarded token (services/admin_auth.py).
+    identity, trace_link, is_admin = await offload.run_sdk(_me_lookups, raw, request)
+    # Whether the agent is saving conversations durably, as its /health says
+    # (services/conversation_durability.py). Cached and bounded, and never
+    # raises: an unreachable agent reads "unknown", not a failed /api/me.
+    durability = await conversation_durability.current()
     return {
         "email": identity["email"],
         "display_name": identity["display_name"],
-        "is_admin": is_admin_for_request(request),
+        "is_admin": is_admin,
         "auto_verdict_threshold": settings.auto_verdict_threshold,
         "transcription_available": dependencies.transcription_available,
         # Consumed by ChatInterface to build per-tool-call MLflow trace links.
         "workspace_host": trace_link["workspace_host"],
         "experiment_id": trace_link["experiment_id"],
+        # {state: durable|ephemeral|unknown, reason: code|null}. The UI warns
+        # on ephemeral only; the chat stream carries the same object.
+        "conversation_durability": durability,
     }
 
 
@@ -306,12 +369,9 @@ if frontend_dist.exists():
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_frontend(full_path: str):
-        requested = (frontend_dist / full_path).resolve()
-        if requested.is_file() and str(requested).startswith(
-            str(frontend_dist.resolve())
-        ):
-            return FileResponse(requested)
-        return FileResponse(frontend_dist / "index.html")
+        # A file under dist/, else index.html (client-side routes); a path
+        # that would leave dist/ is a 404 (services/frontend_files.py).
+        return frontend_response(frontend_dist, full_path)
 
 else:
     logger.warning("Frontend not found at %s - serving API only", frontend_dist)

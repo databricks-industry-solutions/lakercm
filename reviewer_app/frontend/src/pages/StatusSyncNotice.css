@@ -1,0 +1,60 @@
+/* Status-sync failure notice, shared by the dashboard and the documents queue.
+   Palette tokens only (design-system.css), matching HoldReasonBanner. */
+
+.status-sync-notice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  margin-bottom: var(--space-6);
+  border: 1px solid var(--warning-border);
+  border-left: 4px solid var(--warning-500);
+  border-radius: var(--radius-lg);
+  background: var(--warning-bg);
+}
+
+.status-sync-notice__icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-full);
+  background: var(--warning-600);
+  color: white;
+  font-size: var(--text-sm);
+  font-weight: var(--font-bold);
+}
+
+.status-sync-notice__text {
+  margin: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+}
+
+.status-sync-notice__retry {
+  flex: 0 0 auto;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  font-weight: var(--font-medium);
+  cursor: pointer;
+  transition: border-color var(--transition-base);
+}
+
+.status-sync-notice__retry:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.status-sync-notice__retry:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}

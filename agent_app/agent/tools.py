@@ -6,17 +6,17 @@ public.* tables and the UC-synced gold tables. The LLM
 never sees uncleaned bronze/raw-text data: document details come from
 the curated gold layer (label, identifiers, elements, confidence).
 
-TWO EXCEPTIONS. The analytics tier (`get_review_statistics`,
+ONE EXCEPTION. The analytics tier (`get_review_statistics`,
 `get_pipeline_latency_stats`, `query_lakehouse`) reads the governed gold layer
-on the Reyden (Lakehouse//RT) warehouse through the Unity AI Gateway MCP service
-system.ai.dbsql — see "Reyden analytics tier" below; point lookups stay on
-Lakebase. And `search_payer_policy` queries a Vector Search index over the
-synthetic payer-policy corpus (see scripts/payer_policy_content.py) rather than
-Lakebase. It is also the only tool that emits an MLflow RETRIEVER span, which is
-what lets the already-registered `RetrievalGroundedness` judge score live
-traffic (it returns None without one). Note `semantic_search_documents` is
-retrieval-flavored too, but stays inside Lakebase (pgvector) and emits a normal
-tool span.
+on the Lakehouse//RT warehouse through the Unity AI Gateway MCP service
+system.ai.dbsql — see "RT analytics tier" below; point lookups stay on
+Lakebase. `search_payer_policy` reads Lakebase too: an exact cosine scan over
+public.policy_chunks, the synthetic payer-policy corpus (see
+scripts/payer_policy_content.py). It is the only tool that emits an MLflow
+RETRIEVER span, which is what lets the already-registered
+`RetrievalGroundedness` judge score live traffic (it returns None without one).
+Note `semantic_search_documents` is retrieval-flavored too (pgvector), but
+emits a normal tool span.
 
 Security: ContextVar tracks the authenticated user_email for audit
 logging. LakeRCM is an admin/review tool — all authenticated users
@@ -379,9 +379,11 @@ def get_documents_by_status(
       - failed: pipeline failed
 
     Without a status arg, returns counts for every bucket.
-    With a status arg, returns the documents in that bucket (newest first, up
-    to `limit`), each with its `review_reasons`: why the pipeline sent it to
-    review. Use this tool when asked "how many are auto-verified", "what's the
+    With a status arg, returns `total`, how many documents are in that bucket,
+    and the newest `listed` of them (up to `limit`), each with its
+    `review_reasons`: why the pipeline sent it to review. `total` is the
+    bucket's count; `listed` is only how many this reply shows.
+    Use this tool when asked "how many are auto-verified", "what's the
     status breakdown", "why is this waiting for review", or to list documents
     in a specific status.
     """
@@ -411,7 +413,9 @@ def get_documents_by_status(
         return json.dumps(
             {
                 "status": status,
-                "count": 0,
+                # Unknown, not zero: without gold no document has a status.
+                "total": None,
+                "listed": 0,
                 "documents": [],
                 "auto_verify_threshold": threshold,
                 "note": _GOLD_UNAVAILABLE_MSG,
@@ -479,23 +483,32 @@ def get_documents_by_status(
         "failed": "effective_status = 'failed'",
     }[status]
 
+    # The window count is taken before LIMIT, so every row carries the bucket's
+    # full size. The reply used to call len(rows) "count", and with the default
+    # limit the agent read a page of 25 as "25 documents are pending" while 982
+    # were. A limit below 1 would return no row to carry the total.
     rows = db.execute_query(
         classified_cte + f"""
         SELECT id, document_name, file_path, user_email,
                upload_timestamp, processing_timestamp,
                confidence_score, extracted_label, review_reasons,
-               effective_status, has_review
+               effective_status, has_review,
+               COUNT(*) OVER () AS total_in_status
         FROM classified
         WHERE {bucket_predicate}
         ORDER BY COALESCE(upload_timestamp, processing_timestamp) DESC NULLS LAST
         LIMIT %s
         """,
-        (limit,),
+        (max(1, int(limit)),),
     )
+    total = int(rows[0]["total_in_status"]) if rows else 0
+    for row in rows:
+        row.pop("total_in_status", None)
     return json.dumps(
         {
             "status": status,
-            "count": len(rows),
+            "total": total,
+            "listed": len(rows),
             "auto_verify_threshold": threshold,
             "review_reasons_note": _REVIEW_REASONS_NOTE,
             "documents": rows,
@@ -618,9 +631,11 @@ def get_review_statistics(reviewer_email: Optional[str] = None) -> str:
     as of the returned `as_of` (the lakehouse trails live reviews by minutes).
     """
     try:
-        return _review_statistics_reyden(reviewer_email)
+        return _review_statistics_rt(reviewer_email)
     except Exception as e:  # noqa: BLE001 — degrade to the live source
-        logger.warning("review statistics on Reyden failed, using Lakebase: %s", e)
+        logger.warning(
+            "review statistics on the RT warehouse failed, using Lakebase: %s", e
+        )
         return _review_statistics_lakebase(reviewer_email)
 
 
@@ -800,9 +815,11 @@ def get_pipeline_latency_stats(hours: int = 24) -> str:
     """
     hours = max(1, min(hours, 24 * 30))
     try:
-        return _pipeline_latency_reyden(hours)
+        return _pipeline_latency_rt(hours)
     except Exception as e:  # noqa: BLE001 — degrade to the live source
-        logger.warning("pipeline latency on Reyden failed, using Lakebase: %s", e)
+        logger.warning(
+            "pipeline latency on the RT warehouse failed, using Lakebase: %s", e
+        )
         return _pipeline_latency_lakebase(hours)
 
 
@@ -1762,9 +1779,9 @@ def add_review_note(note_text: str) -> str:
 
 
 # =============================================================================
-# Payer-policy retrieval (Vector Search)
+# Payer-policy retrieval (Lakebase)
 # =============================================================================
-# This is the agent's only RETRIEVER-span tool. Two deliberate design points:
+# This is the agent's only RETRIEVER-span tool. Three deliberate design points:
 #
 #   1. The inner `_retrieve_policy_documents` is traced as span_type=RETRIEVER
 #      and returns mlflow `Document` objects. That output schema is what
@@ -1772,27 +1789,16 @@ def add_review_note(note_text: str) -> str:
 #      retrieved context. Returning plain strings/dicts here would log the span
 #      but give the judge nothing to ground against.
 #   2. Every failure degrades to a plain-language message instead of raising.
-#      Vector Search may not be provisioned on a given demo workspace (see the
-#      best-effort note in scripts/create_vector_index.py); when it is not, the
-#      agent must still answer everything else rather than erroring the turn.
-
-
-def _policy_index_name() -> str:
-    """Fully-qualified index name, derived unless explicitly configured."""
-    if settings.vector_search_index:
-        return settings.vector_search_index
-    return f"{settings.catalog}.{settings.schema_name}.payer_policy_index"
-
-
-_POLICY_COLUMNS = [
-    "policy_id",
-    "payer",
-    "policy_type",
-    "title",
-    "content",
-    "citation_label",
-    "related_codes",
-]
+#      When the backend is down, the agent must still answer everything else
+#      rather than erroring the turn.
+#   3. One backend: an exact cosine scan over public.policy_chunks on this
+#      target's own branch, which the reviewer seeds. An earlier version ran it
+#      beside a Vector Search arm chosen by LAKERCM_POLICY_RETRIEVER. That arm and
+#      both of its settings are gone, so no environment value can send a
+#      turn to Vector Search, and there is nothing to fall back to. A zero or
+#      short query vector, any Lakebase error and 0 rows all mean
+#      "unavailable", never "no policy matched": with 15 rows and no score
+#      threshold, 0 rows can only be an empty table or the wrong model.
 
 _POLICY_UNAVAILABLE_MSG = (
     "Payer-policy retrieval is not available in this environment, so I cannot "
@@ -1801,63 +1807,193 @@ _POLICY_UNAVAILABLE_MSG = (
 )
 
 
+# The span's retrieval.backend and /health's backend. Still written, so the
+# trace and health contracts don't change, and a Lakebase span can be told
+# from a Vector Search-era one (which has no attribute or
+# "vector_search").
+POLICY_BACKEND = "lakebase"
+
+# Retired. They select nothing now; a process that still sets
+# one gets a startup warning, so a leftover override is visible in the logs.
+RETIRED_POLICY_ENV = ("LAKERCM_POLICY_RETRIEVER", "LAKERCM_VS_INDEX")
+
+
+def _retired_policy_env(environ=None) -> list:
+    """The retired retriever variables `environ` still sets, by name.
+
+    LAKERCM_POLICY_RETRIEVER=lakebase is the old default, so it isn't flagged.
+    """
+    env = os.environ if environ is None else environ
+    found = []
+    retriever = (env.get("LAKERCM_POLICY_RETRIEVER") or "").strip().lower()
+    if retriever not in ("", POLICY_BACKEND):
+        found.append("LAKERCM_POLICY_RETRIEVER")
+    if (env.get("LAKERCM_VS_INDEX") or "").strip():
+        found.append("LAKERCM_VS_INDEX")
+    return found
+
+
+def _warn_retired_policy_env(environ=None) -> list:
+    found = _retired_policy_env(environ)
+    for name in found:
+        # The name only: the value is an index name or a backend, and the
+        # message is the same either way.
+        logger.warning(
+            "%s is retired: search_payer_policy reads Lakebase only and "
+            "ignores it. Unset it.",
+            name,
+        )
+    return found
+
+
+_warn_retired_policy_env()
+
+
+class PolicyRetrievalUnavailable(RuntimeError):
+    """Lakebase could not answer. `error_class` names why, for the span,
+    /health and the gate; the message never carries query text."""
+
+    def __init__(self, error_class: str, detail: str = ""):
+        super().__init__(f"{error_class}: {detail}" if detail else error_class)
+        self.error_class = error_class
+
+
+# The last retrieval failure, for /health. A plain dict: small, read-only from
+# the health route, and written only on the failure path.
+_POLICY_LAST_ERROR: dict = {}
+
+
+def _note_policy_error(backend: str, error_class: str) -> None:
+    _POLICY_LAST_ERROR.clear()
+    _POLICY_LAST_ERROR.update(
+        {
+            "backend": backend,
+            "error_class": error_class,
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+    )
+
+
+def _policy_span():
+    try:
+        import mlflow
+
+        return mlflow.get_current_active_span()
+    except Exception:  # pragma: no cover - tracing must never break retrieval
+        return None
+
+
+def _set_policy_span_attrs(**attrs) -> None:
+    span = _policy_span()
+    if span is None:
+        return
+    for key, value in attrs.items():
+        if value is not None:
+            try:
+                span.set_attribute(key, value)
+            except Exception:  # pragma: no cover
+                pass
+
+
 def _retrieve_policy_documents(query: str, num_results: int) -> list:
-    """Query the policy index and return mlflow Documents.
+    """Retrieve policy Documents from Lakebase.
 
     Traced as a RETRIEVER span (decorated at call time in `search_payer_policy`
     so an import-time mlflow failure can never break tool registration).
-    Raises on transport errors; the caller converts them to a message.
+    Raises on failure; the caller converts it to a message. Documents carry
+    page_content = policy text and metadata policy_id, payer, policy_type,
+    title, citation_label, related_codes and similarity_score.
     """
+    _set_policy_span_attrs(**{"retrieval.backend": POLICY_BACKEND})
+    return _retrieve_policy_documents_lakebase(query, num_results)
+
+
+# Exact scan, no HNSW (15 rows; an approximate index plus the model filter could
+# return fewer than k). policy_id breaks distance ties, so the order is stable.
+_POLICY_LAKEBASE_SQL = """
+SELECT policy_id, payer, policy_type, title, content, citation_label,
+       related_codes, corpus_revision,
+       1 - (embedding <=> %s::vector) AS score
+FROM public.policy_chunks
+WHERE embedding_model = %s
+ORDER BY embedding <=> %s::vector, policy_id
+LIMIT %s
+"""
+
+
+def _policy_query_vector(query: str) -> str:
+    """The query's pgvector literal, or raise embedding_unavailable.
+
+    services.embeddings.embed_one never raises: on any failure it returns a
+    zero vector, and pgvector's cosine distance to a zero vector is NaN, so the
+    scan would return k arbitrary policies that the model would then cite, and
+    the citation scorer would pass (cited is a subset of retrieved). The
+    retired Vector Search arm embedded the query server-side; here the agent
+    embeds it, so the failure has to be refused here.
+    """
+    import math
+
+    from services.embeddings import EMBEDDING_DIMS, embed_one, to_pgvector_literal
+
+    raw = embed_one(query)
+    if (
+        not raw
+        or len(raw) != EMBEDDING_DIMS
+        or not all(math.isfinite(float(x)) for x in raw)
+        or not any(float(x) != 0.0 for x in raw)
+    ):
+        raise PolicyRetrievalUnavailable("embedding_unavailable")
+    return to_pgvector_literal(raw)
+
+
+def _retrieve_policy_documents_lakebase(query: str, num_results: int) -> list:
     from mlflow.entities import Document
 
-    w = _get_workspace_client()
-    resp = w.vector_search_indexes.query_index(
-        index_name=_policy_index_name(),
-        columns=_POLICY_COLUMNS,
-        query_text=query,
-        num_results=num_results,
+    from services.embeddings import EMBEDDING_MODEL
+
+    try:
+        qvec = _policy_query_vector(query)
+        try:
+            rows = get_db().execute_query_untraced(
+                _POLICY_LAKEBASE_SQL, (qvec, EMBEDDING_MODEL, qvec, num_results)
+            )
+        except Exception as e:
+            raise PolicyRetrievalUnavailable("lakebase_error", type(e).__name__) from e
+        if not rows:
+            raise PolicyRetrievalUnavailable("empty_corpus")
+    except PolicyRetrievalUnavailable as e:
+        # The span ends in ERROR (the raise), with empty outputs and the reason.
+        span = _policy_span()
+        if span is not None:
+            try:
+                span.set_outputs([])
+            except Exception:  # pragma: no cover
+                pass
+        _set_policy_span_attrs(**{"retrieval.error_class": e.error_class})
+        _note_policy_error(POLICY_BACKEND, e.error_class)
+        raise
+
+    _set_policy_span_attrs(
+        **{
+            "retrieval.corpus_revision": (rows[0].get("corpus_revision") or "").strip()
+            or None,
+            "retrieval.embedding_model": EMBEDDING_MODEL,
+        }
     )
-    rows = getattr(getattr(resp, "result", None), "data_array", None) or []
-
-    # Bind values by the manifest's COLUMN NAMES, not by the order we requested.
-    # The response carries `manifest.columns` precisely because positional order
-    # is not contractual; zipping against our own list would, on any reordering,
-    # silently mislabel every field (content read as title, the wrong
-    # citation_label attached) and the agent would cite the WRONG policy with
-    # full confidence instead of failing. Fall back to the requested order only
-    # if the manifest is absent.
-    manifest = getattr(resp, "manifest", None)
-    manifest_cols = getattr(manifest, "columns", None) or []
-    col_names = [
-        getattr(c, "name", None) or (c.get("name") if isinstance(c, dict) else None)
-        for c in manifest_cols
-    ]
-    col_names = [c for c in col_names if c]
-    if not col_names:
-        col_names = list(_POLICY_COLUMNS)
-
     docs = []
-    for row in rows:
-        values = dict(zip(col_names, row))
-        # Vector Search reports the similarity score as a `score` column IN the
-        # manifest, so read it by name. The positional fallback only covers a
-        # response whose manifest omits it (an earlier version relied on the
-        # fallback alone, and since the manifest does list `score`, the score was
-        # always None).
-        score = values.get("score")
-        if score is None and len(row) > len(col_names):
-            score = row[len(col_names)]
+    for r in rows:
+        score = r.get("score")
         docs.append(
             Document(
-                page_content=values.get("content") or "",
+                page_content=r.get("content") or "",
                 metadata={
-                    "policy_id": values.get("policy_id"),
-                    "payer": values.get("payer"),
-                    "policy_type": values.get("policy_type"),
-                    "title": values.get("title"),
-                    "citation_label": values.get("citation_label"),
-                    "related_codes": values.get("related_codes"),
-                    "similarity_score": score,
+                    "policy_id": r.get("policy_id"),
+                    "payer": r.get("payer"),
+                    "policy_type": r.get("policy_type"),
+                    "title": r.get("title"),
+                    "citation_label": r.get("citation_label"),
+                    "related_codes": r.get("related_codes"),
+                    "similarity_score": float(score) if score is not None else None,
                 },
             )
         )
@@ -1906,6 +2042,9 @@ def search_payer_policy(query: str, num_results: int = 0) -> str:
     try:
         docs = traced(query, limit)
     except Exception as e:  # noqa: BLE001 — degrade, never error the turn
+        # The message is the error class only; the query is never logged.
+        if not isinstance(e, PolicyRetrievalUnavailable):
+            _note_policy_error(POLICY_BACKEND, "retrieval_error")
         logger.warning("payer-policy retrieval failed: %s", e)
         return _POLICY_UNAVAILABLE_MSG
 
@@ -1943,11 +2082,100 @@ def search_payer_policy(query: str, num_results: int = 0) -> str:
     )
 
 
+# /health's policy_retrieval block. Probed over the agent's OWN Lakebase
+# connection, so a missing SELECT grant for the agent's PGUSER shows up here as
+# degraded (the reviewer's health can only see its own privileges). Cached, so
+# a probe hits Lakebase at most once per TTL; health never creates the pool.
+_POLICY_HEALTH_TTL_S = 300.0
+_POLICY_HEALTH_CACHE: dict = {}
+_POLICY_HEALTH_LOCK = threading.Lock()
+
+_POLICY_HEALTH_SQL = """
+SELECT count(*) AS rows,
+       count(*) FILTER (WHERE embedding_model = %s) AS model_rows,
+       count(DISTINCT corpus_revision) AS revisions,
+       min(corpus_revision) AS revision,
+       max(loaded_at) AS loaded_at
+FROM public.policy_chunks
+"""
+
+
+def _probe_policy_corpus(model: str) -> dict:
+    from services import lakehouse_db
+
+    db = getattr(lakehouse_db, "_db_singleton", None)
+    # Both checks: execute_query_untraced would (re)create a missing pool, and a
+    # health probe must not.
+    if db is None or getattr(db, "_connection_pool", None) is None:
+        return {"state": "unknown", "reason": "lakebase pool not initialized"}
+    try:
+        rows = db.execute_query_untraced(_POLICY_HEALTH_SQL, (model,))
+    except Exception as e:  # noqa: BLE001 - reported, never raised
+        # The class is the diagnosis: UndefinedTable (Alembic not at 000039),
+        # InsufficientPrivilege (the reader grant is missing on this branch).
+        return {
+            "state": "degraded",
+            "reason": "probe_failed",
+            "probe_error": type(e).__name__,
+        }
+    r = rows[0] if rows else {}
+    n = int(r.get("rows") or 0)
+    model_rows = int(r.get("model_rows") or 0)
+    revisions = int(r.get("revisions") or 0)
+    loaded_at = r.get("loaded_at")
+    revision = (r.get("revision") or "").strip() if revisions == 1 else ""
+    out = {
+        "rows": n,
+        "model_rows": model_rows,
+        "revision": revision or None,
+        "loaded_at": (
+            loaded_at.isoformat() if hasattr(loaded_at, "isoformat") else loaded_at
+        ),
+    }
+    if n == 0:
+        out.update(state="degraded", reason="empty_corpus")
+    elif model_rows < n:
+        out.update(state="degraded", reason="embedding_model_mismatch")
+    elif revisions != 1:
+        out.update(state="degraded", reason="mixed_revisions")
+    else:
+        out.update(state="ok", reason=None)
+    return out
+
+
+def policy_retrieval_status(now: float | None = None) -> dict:
+    """{backend, state, rows, revision, embedding_model, last_error, ...}.
+
+    Blocking (a DB round trip on a cache miss); the async health route runs it
+    in a thread with a deadline.
+    """
+    from services.embeddings import EMBEDDING_MODEL
+
+    now = time.monotonic() if now is None else now
+    block: dict = {"backend": POLICY_BACKEND, "embedding_model": EMBEDDING_MODEL}
+    with _POLICY_HEALTH_LOCK:
+        cached = _POLICY_HEALTH_CACHE.get("value")
+        fresh = cached is not None and now - _POLICY_HEALTH_CACHE["at"] < (
+            _POLICY_HEALTH_TTL_S
+        )
+    if not fresh:
+        cached = _probe_policy_corpus(EMBEDDING_MODEL)
+        cached["checked_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with _POLICY_HEALTH_LOCK:
+            _POLICY_HEALTH_CACHE.update({"at": now, "value": cached})
+    block.update(cached)
+    last = dict(_POLICY_LAST_ERROR)
+    block["last_error"] = last.get("error_class")
+    block["last_error_backend"] = last.get("backend")
+    block["last_error_at"] = last.get("at")
+    return block
+
+
 # =============================================================================
-# Reyden analytics tier (Lakehouse//RT via the system.ai.dbsql MCP service)
+# RT analytics tier (Lakehouse//RT via the system.ai.dbsql MCP service)
 # =============================================================================
 # Point lookups stay on Lakebase above: live, ~5 ms. Rates, trends and breakdowns
-# read the governed gold layer on the Reyden warehouse instead: the same
+# read the governed gold layer on the RT warehouse instead: the same
 # review_metrics / fact_* objects the reviewer dashboard reads, so the agent and
 # the dashboard share one definition. Gold trails Lakebase by the CDF sync plus
 # the MV refresh (minutes), which is why the fixed tools report `as_of` and fall
@@ -1955,23 +2183,43 @@ def search_payer_policy(query: str, num_results: int = 0) -> str:
 #
 # Transport: JSON-RPC to the Unity AI Gateway MCP service system.ai.dbsql
 # (governed: EXECUTE grants, usage tracking), with `_meta.warehouse_id` pinning
-# every call to the Reyden warehouse. Plain httpx plus the SDK's auth headers
+# every call to the RT warehouse. Plain httpx plus the SDK's auth headers
 # keeps the tools synchronous and adds no dependency.
 #
-# Read-only is enforced HERE, not by the warehouse. The gateway service exposes
-# a read/write execute_sql, the agent SP holds MODIFY on the schema, and
-# Lakehouse//RT itself executed a CREATE TABLE AS SELECT through this path while
-# rejecting DROP TABLE (2026-09). So a statement is sent only if
-# _qualify_read_only accepts it, and a missing or misdirected pin fails closed.
+# Read-only is enforced HERE, not by the service or the warehouse.
+# - The service (read live on dev, 2026-12-09): tools/list offers
+#   execute_sql ("Supports SELECT and, unless disabled by policy, writes
+#   (INSERT/UPDATE/CREATE/etc.)") and poll_sql_result. The execute_sql_read_only
+#   the docs name isn't listed, and a DROP VIEW sent to it still reached the
+#   warehouse (refused there only as unsupported on Lakehouse//RT).
+# - The warehouse: Lakehouse//RT executed a CREATE TABLE AS SELECT through
+#   this path while rejecting DROP TABLE (2026-09), when the agent SP still
+#   held MODIFY on the schema.
+# - The grants: the agent SP holds no schema MODIFY
+#   (bundles/foundation/resources/infrastructure.yml); MODIFY only on its 4
+#   *_otel_* trace tables. That is the layer under this guard, not a reason
+#   to drop it: CREATE_FUNCTION and MANAGE stay for the prompt registry, with
+#   MANAGE the SP could grant itself MODIFY, and the trace tables stay
+#   writable.
+# So a statement is sent only if _qualify_read_only accepts it, and a missing
+# or misdirected pin fails closed.
+#
+# Result shape (same read): rows are in result.data_array, each
+# {"values": [{"string_value": ...}]}, with {"null_value": ...} for NULL. The
+# data_typed_array the docs name was never set. A zero-row result has no data
+# field at all, and its manifest.total_row_count is 0 (_result_data_array).
 
 _DBSQL_MCP_PATH = "/ai-gateway/mcp-services/system.ai.dbsql"
-_REYDEN_POLL_SECONDS = 1.0
-_REYDEN_DEADLINE_SECONDS = 25.0
-_REYDEN_MAX_ROWS = 200
+_RT_POLL_SECONDS = 1.0
+_RT_DEADLINE_SECONDS = 25.0
+_RT_MAX_ROWS = 200
 
 # The only objects the analytics tier reads. Claim codes come only through the
 # PHI-masked view, never the raw gold_claim_codes table (Genie's rule too).
-_REYDEN_OBJECTS = frozenset(
+# pending_queue_breakdown is a no-parameter, counts-only TVF
+# (scripts/create_semantic_layer.py), called as `FROM pending_queue_breakdown()`:
+# _TABLE_REF stops at the `(`, so the call is qualified like a table.
+_RT_OBJECTS = frozenset(
     {
         "review_metrics",
         "document_ops_metrics",
@@ -1980,10 +2228,20 @@ _REYDEN_OBJECTS = frozenset(
         "fact_document_processing",
         "dim_document",
         "gold_claim_codes_secure",
+        "pending_queue_breakdown",
     }
 )
 
-_SQL_LITERAL = re.compile(r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.)*\"")
+# Lexical units the read-only guard must see the way Spark SQL does. A backtick
+# identifier is code, not a literal: a quote inside one (`'`) must not open a
+# string, or everything up to the next quote would skip the checks below. Raw
+# strings (r'...', R"...") have no escapes: r'\' is a whole literal, so reading
+# its backslash as an escape would let the literal swallow the code after it.
+_SQL_LITERAL = re.compile(
+    r"(?<![\w$])[rR]'[^']*'|(?<![\w$])[rR]\"[^\"]*\""
+    r"|'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.)*\""
+)
+_SQL_TOKEN = re.compile(r"`(?:[^`]|``)*`|" + _SQL_LITERAL.pattern)
 _TABLE_REF = re.compile(r"\b(FROM|JOIN)(\s+)([`\w.]+)", re.IGNORECASE)
 _CTE_NAME = re.compile(r"(?:\bWITH|,)\s*`?(\w+)`?\s+AS\s*\(", re.IGNORECASE)
 _WRITE_WORDS = re.compile(
@@ -2003,7 +2261,7 @@ _rpc_ids = itertools.count(1)
 _dbsql_http = None
 
 
-class ReydenUnavailable(RuntimeError):
+class RtWarehouseUnavailable(RuntimeError):
     """The analytics tier cannot run here: no pin, or the pin is misdirected."""
 
 
@@ -2037,14 +2295,18 @@ def _qualify_read_only(
     cut duplicated this whole function instead, and the copy diverged.
 
     Raises ReadOnlyViolation unless it is a single SELECT (or WITH ... SELECT)
-    that reads only _REYDEN_OBJECTS, with no comments and no side-effecting
+    that reads only _RT_OBJECTS, with no comments and no side-effecting
     functions. Literals are masked before any check, so a string can neither
     hide a write nor trip a false positive.
     """
     sql = statement.strip().rstrip(";").rstrip()
     parts = []  # (is_literal, text)
     pos = 0
-    for m in _SQL_LITERAL.finditer(sql):
+    for m in _SQL_TOKEN.finditer(sql):
+        if m.group(0).startswith("`"):
+            # An identifier stays in the code around it, so FROM `x` is still
+            # one table reference to check and qualify.
+            continue
         parts.append((False, sql[pos : m.start()]))
         parts.append((True, m.group(0)))
         pos = m.end()
@@ -2068,7 +2330,7 @@ def _qualify_read_only(
     if not schema:
         schema = str(getattr(settings, "schema_name", "") or "")
     if objects is None:
-        objects = _REYDEN_OBJECTS
+        objects = _RT_OBJECTS
     ctes = {name.lower() for name in _CTE_NAME.findall(code)}
     allowed = ", ".join(sorted(objects))
 
@@ -2102,13 +2364,13 @@ def _qualify_read_only(
 
 
 def _pinned_warehouse_id() -> str:
-    """The Reyden warehouse id every call pins to; fails closed when unset."""
+    """The RT warehouse id every call pins to; fails closed when unset."""
     warehouse_id = str(getattr(settings, "dbsql_mcp_warehouse_id", "") or "")
     if not warehouse_id:
-        raise ReydenUnavailable("DBSQL_MCP_WAREHOUSE_ID is not set")
+        raise RtWarehouseUnavailable("DBSQL_MCP_WAREHOUSE_ID is not set")
     if warehouse_id == os.environ.get("MLFLOW_TRACING_SQL_WAREHOUSE_ID"):
         # The standard (writable) warehouse is MLflow's; the pin must not be it.
-        raise ReydenUnavailable(
+        raise RtWarehouseUnavailable(
             "DBSQL_MCP_WAREHOUSE_ID points at the standard warehouse"
         )
     return warehouse_id
@@ -2161,6 +2423,42 @@ def _mcp_call(tool_name: str, arguments: dict, warehouse_id: str) -> dict:
     return result.get("structuredContent") or {}
 
 
+class RtResultUnreadable(RuntimeError):
+    """A SUCCEEDED result with no rows this tier can read, and no zero-row count."""
+
+
+# Fixed text: the model sees this, never the response itself.
+_RT_UNREADABLE = "the analytics result had no rows this tool can read"
+
+
+def _result_data_array(content: dict) -> list:
+    """result.data_array, or [] only when the result says it has no rows.
+
+    A live zero-row result has no data field, and manifest.total_row_count is
+    0. Anything else without data_array raises RtResultUnreadable, so a field
+    this tier doesn't read can't pass for an empty answer: a missing count, a
+    count above 0, or rows only in data_typed_array (not converted; never seen
+    live). The log names the response's keys and state, never its values.
+    """
+    result = content.get("result") or {}
+    data = result.get("data_array")
+    if data is not None:
+        return data
+    manifest = content.get("manifest") or {}
+    total = manifest.get("total_row_count")
+    if total == 0 and not isinstance(total, bool) and "data_typed_array" not in result:
+        return []
+    logger.warning(
+        "analytics result unreadable: state=%s keys=%s result keys=%s "
+        "manifest keys=%s",
+        (content.get("status") or {}).get("state"),
+        sorted(content),
+        sorted(result),
+        sorted(manifest),
+    )
+    raise RtResultUnreadable(_RT_UNREADABLE)
+
+
 def _span(name: str):
     """An MLflow span context, or a no-op one: tracing must never break a tool."""
     try:
@@ -2171,10 +2469,10 @@ def _span(name: str):
         return contextlib.nullcontext()
 
 
-def _reyden_sql(
+def _rt_sql(
     statement: str, schema: str = "", objects: frozenset | None = None
 ) -> tuple[list[dict], bool]:
-    """Run ONE read-only statement on the Reyden warehouse.
+    """Run ONE read-only statement on the RT warehouse.
 
     Returns (rows as dicts of strings, truncated). Traced as `dbsql_mcp_call`,
     a plain span (not TOOL, so tool_call_budget doesn't count it twice) with no
@@ -2185,11 +2483,11 @@ def _reyden_sql(
     sql = _qualify_read_only(statement, schema=schema, objects=objects)
     with _span("dbsql_mcp_call") as span:
         content = _mcp_call("execute_sql", {"query": sql}, warehouse_id)
-        deadline = time.monotonic() + _REYDEN_DEADLINE_SECONDS
+        deadline = time.monotonic() + _RT_DEADLINE_SECONDS
         while (content.get("status") or {}).get("state") in ("PENDING", "RUNNING"):
             if time.monotonic() > deadline:
                 raise TimeoutError("analytics query timed out")
-            time.sleep(_REYDEN_POLL_SECONDS)
+            time.sleep(_RT_POLL_SECONDS)
             content = _mcp_call(
                 "poll_sql_result",
                 {"statement_id": content.get("statement_id")},
@@ -2206,12 +2504,12 @@ def _reyden_sql(
             )
             or []
         ]
-        data = (content.get("result") or {}).get("data_array") or []
+        data = _result_data_array(content)
         rows = [
             dict(zip(columns, [v.get("string_value") for v in (r.get("values") or [])]))
-            for r in data[:_REYDEN_MAX_ROWS]
+            for r in data[:_RT_MAX_ROWS]
         ]
-        truncated = len(data) > _REYDEN_MAX_ROWS or bool(content.get("truncated"))
+        truncated = len(data) > _RT_MAX_ROWS or bool(content.get("truncated"))
         if span is not None and hasattr(span, "set_attributes"):
             try:
                 span.set_attributes(
@@ -2227,8 +2525,18 @@ def _reyden_sql(
 
 
 def _sql_string(value: str) -> str:
-    """A SQL string literal (system.ai.dbsql takes no parameter markers)."""
-    return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
+    """A Databricks SQL string literal that reads back as `value`.
+
+    system.ai.dbsql takes no parameter markers (_rt_sql sends execute_sql the
+    query text alone), so values go in as literals. Databricks SQL reads
+    backslash escapes inside a literal, and it reads `'o''brien'` as two
+    adjacent literals, concatenated: `obrien`. So the backslash is doubled
+    first, then the quote is written `\\'`. That's the escape
+    scripts/seed_reference_data.py's sql_str uses (checked live on the
+    warehouse). _SQL_LITERAL masks this form as one literal, as the engine
+    reads it.
+    """
+    return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
 def _to_int(value) -> int:
@@ -2239,8 +2547,8 @@ def _to_float(value) -> Optional[float]:
     return float(value) if value not in (None, "") else None
 
 
-def _review_statistics_reyden(reviewer_email: Optional[str]) -> str:
-    """get_review_statistics from the review_metrics metric view on Reyden."""
+def _review_statistics_rt(reviewer_email: Optional[str]) -> str:
+    """get_review_statistics from the review_metrics metric view on the RT warehouse."""
     # A reviewer filter scopes the HUMAN rows only; the auto-verified count stays
     # workspace-wide, as it is in the Lakebase version.
     where = (
@@ -2248,7 +2556,7 @@ def _review_statistics_reyden(reviewer_email: Optional[str]) -> str:
         if reviewer_email
         else ""
     )
-    rows, _ = _reyden_sql(f"""
+    rows, _ = _rt_sql(f"""
         WITH m AS (
             SELECT verdict, is_automated,
                    MEASURE(review_count) AS cnt,
@@ -2288,16 +2596,16 @@ def _review_statistics_reyden(reviewer_email: Optional[str]) -> str:
             "auto_verified_count": auto_verified,
             "auto_verify_threshold": settings.auto_verdict_threshold,
             "as_of": as_of,
-            "source": "lakehouse gold (review_metrics), via Reyden",
+            "source": "lakehouse gold (review_metrics), via the RT warehouse",
         },
         indent=2,
         default=str,
     )
 
 
-def _pipeline_latency_reyden(hours: int) -> str:
-    """get_pipeline_latency_stats from fact_document_processing on Reyden."""
-    rows, _ = _reyden_sql(f"""
+def _pipeline_latency_rt(hours: int) -> str:
+    """get_pipeline_latency_stats from fact_document_processing on the RT warehouse."""
+    rows, _ = _rt_sql(f"""
         WITH s AS (
             SELECT COUNT(pipeline_seconds) AS total,
                    ROUND(AVG(pipeline_seconds), 1) AS avg_seconds,
@@ -2313,7 +2621,7 @@ def _pipeline_latency_reyden(hours: int) -> str:
         """)
     row = rows[0] if rows else {}
     total = _to_int(row.get("total"))
-    source = "lakehouse gold (fact_document_processing), via Reyden"
+    source = "lakehouse gold (fact_document_processing), via the RT warehouse"
     if total == 0:
         return json.dumps(
             {
@@ -2340,10 +2648,10 @@ def _pipeline_latency_reyden(hours: int) -> str:
 
 
 # =============================================================================
-# Knowledge graph traversal (via Reyden)
+# Knowledge graph traversal (via the RT warehouse)
 # =============================================================================
 # Single multi-hop graph-traversal tool over the OntoBricks claims knowledge
-# graph. Reuses the Reyden SQL infrastructure so it shares the same injection
+# graph. Reuses the RT SQL infrastructure so it shares the same injection
 # guard and warehouse pin. Feature-flagged OFF by default; the dev target
 # enables it via config.kg_enabled.
 
@@ -2572,12 +2880,12 @@ def traverse_claims_graph(
 
         # Run the query
         try:
-            rows, truncated = _reyden_sql(
+            rows, truncated = _rt_sql(
                 sql, schema=kg_schema, objects=frozenset({"triplestore_lakercm_v1"})
             )
         except ReadOnlyViolation as e:
             return json.dumps({"error": str(e)})
-        except ReydenUnavailable:
+        except RtWarehouseUnavailable:
             return _kg_unavailable()
         except Exception as e:
             logger.warning("KG traversal failed: %s", e)
@@ -2660,13 +2968,28 @@ def query_lakehouse(sql: str) -> str:
         auth_status, billed_amount, codes_total, codes_invalid, is_clean_claim,
         confidence_score, is_automated, extracted_at, denial_carc_code,
         denial_category, denial_reason)
+        It has no document join key: its document_name and claim_id are
+        pseudonyms, so never join it to the document tables, by name or
+        otherwise.
+    Function (no arguments, one row of counts):
+      SELECT * FROM pending_queue_breakdown()
+        For why documents are pending across the whole review queue. Columns:
+        pending_documents (not failed, not auto-verified, not yet reviewed;
+        includes stored-pending documents with no claim coding row),
+        no_claim_row, with_claim_row (the two add up to pending_documents),
+        confidence_null, below_threshold and at_or_above_threshold (these
+        three add up to with_claim_row), invalid_codes (overlaps the three),
+        threshold_used. It trails the live queue by minutes; the live pending
+        total comes from get_documents_by_status. Report these counts in
+        words (for example "documents with no claim coding row"), not by
+        their column names or the function's name.
     Returns up to 200 rows as {"columns", "rows"}.
     """
     try:
-        rows, truncated = _reyden_sql(sql)
+        rows, truncated = _rt_sql(sql)
     except ReadOnlyViolation as e:
         return f"Query refused: {e}. Rewrite it as one SELECT over the listed objects."
-    except ReydenUnavailable as e:
+    except RtWarehouseUnavailable as e:
         logger.warning("query_lakehouse unavailable: %s", e)
         return (
             "Lakehouse analytics are not available in this environment. Answer "
@@ -2772,7 +3095,7 @@ def get_all_tools() -> list:
         search_payer_policy,
         get_pipeline_latency_stats,
         get_recent_pipeline_events,
-        # Ad-hoc lakehouse analytics on the Reyden warehouse. After the fixed
+        # Ad-hoc lakehouse analytics on the RT warehouse. After the fixed
         # tools, so the model reaches for those first.
         query_lakehouse,
         # Knowledge graph traversal (feature-flagged; only registered when enabled).

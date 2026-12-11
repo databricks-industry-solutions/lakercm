@@ -101,6 +101,62 @@ class TestTierAgentsSurviveClone(unittest.TestCase):
 
 
 @unittest.skipUnless(_HAVE_AGUI, "ag_ui_langgraph not installed")
+class TestTierAgentRunStateIsPerConversation(unittest.TestCase):
+    """The tier agents are shared; their run state must not be.
+
+    LangGraphAgent keeps per-run state on the instance (active_run,
+    messages_in_process); add_langgraph_fastapi_endpoint clones the dispatcher per
+    request for that reason. The tier agents are boot-time singletons, so the
+    dispatcher has to clone the one it picks, or two conversations routed to the
+    same tier at once share one active_run and one stream ends with no answer.
+    """
+
+    def _agent(self):
+        from ag_ui_langgraph import LangGraphAgent
+
+        return LangGraphAgent(name="t", graph=_FakeGraph(), description="d")
+
+    def test_run_state_lives_on_the_instance(self):
+        # Pins the upstream contract the clone guards against. If a release moves
+        # run state off the instance, this fails and the clone can be revisited.
+        agent = self._agent()
+        self.assertIn("active_run", vars(agent))
+        self.assertIn("messages_in_process", vars(agent))
+
+    def test_a_clone_has_its_own_run_state_and_the_same_graph(self):
+        shared = self._agent()
+        shared.active_run = {"id": "conversation-a"}
+        shared.messages_in_process["conversation-a"] = {"id": "m1"}
+        per_run = shared.clone()
+        self.assertIsNone(per_run.active_run)
+        self.assertEqual(per_run.messages_in_process, {})
+        # Cheap: the compiled graph is reused, not rebuilt.
+        self.assertIs(per_run.graph, shared.graph)
+
+    def test_main_clones_the_tier_agent_before_running_it(self):
+        from pathlib import Path
+
+        src = (Path(__file__).resolve().parents[1] / "main.py").read_text()
+        cls = src.split("class _TracedAGUIAgent", 1)[1].split("\nclass ", 1)[0]
+        # The pick and the clone live in _resolve_routing (routing moved
+        # inside the turn's span); run() streams what it returns.
+        routing = cls.split("async def _resolve_routing(", 1)[1].split("\n    def ", 1)[
+            0
+        ]
+        routing = routing.split("\n    async def ", 1)[0]
+        picked = routing.index("inner_agent = self._tier_agents.get(routing_tier)")
+        cloned = routing.index("inner_agent = inner_agent.clone()")
+        self.assertLess(picked, cloned)
+        self.assertIn(
+            "return routing_tier, routing_source, requested, inner_agent", routing
+        )
+        run_body = cls.split("async def run(self, input):", 1)[1]
+        resolved = run_body.index("await self._resolve_routing(")
+        streamed = run_body.index("inner_agent.run(input)")
+        self.assertLess(resolved, streamed)
+
+
+@unittest.skipUnless(_HAVE_AGUI, "ag_ui_langgraph not installed")
 class TestTracedAgentDeclaresClone(unittest.TestCase):
     def test_main_overrides_clone(self):
         # Source-level, because importing agent_app.main mounts endpoints and

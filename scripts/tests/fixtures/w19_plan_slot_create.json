@@ -1,0 +1,27 @@
+{
+  "plan_version": 2,
+  "cli_version": "1.30.0",
+  "plan": {
+    "resources.experiments.slot_traces_experiment": {
+      "action": "create",
+      "new_state": {
+        "value": {
+          "name": "/Shared/lakercm/slot-traces_pv3",
+          "tags": [
+            {
+              "key": "mlflow.monitoring.sqlWarehouseId",
+              "value": "wh-1"
+            }
+          ],
+          "trace_location": {
+            "uc_trace_location": {
+              "catalog": "cat",
+              "schema": "lakercm_dev",
+              "table_prefix": "pv3_agent_traces"
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -26,19 +26,19 @@ psycopg[binary]==3.3.5
 psycopg-pool==3.3.1
 langchain==1.4.0
 langchain-community==0.4.2
-langgraph==1.2.11
+langgraph==1.2.14
 # create_react_agent post_model_hook needs the v2 prebuilt graph
 # (langgraph-prebuilt 0.6+), which this exact pin satisfies — it keeps the
 # AG-UI path's post_model_hook (surfaces trace_id into state) guaranteed.
 # Do not downgrade below 0.6.0.
 langgraph-prebuilt==1.1.0
-langgraph-checkpoint-postgres==3.1.2
+langgraph-checkpoint-postgres==3.1.3
 langchain-core==1.6.2
 langchain-openai==1.6.0
-mlflow[databricks]==3.16.0
+mlflow[databricks]==3.18.0
 # OTel OTLP gRPC exporter for the opt-in Apps telemetry path. Exact-pinned
 # already on dev; kept exact here to satisfy the supply-chain checklist.
-opentelemetry-exporter-otlp-proto-grpc==1.43.0
+opentelemetry-exporter-otlp-proto-grpc==1.45.2
 databricks-agents==1.12.0
 httpx==0.28.1
 sse-starlette==3.4.10

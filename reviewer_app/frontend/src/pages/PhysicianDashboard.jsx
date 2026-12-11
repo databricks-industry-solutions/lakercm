@@ -1,8 +1,9 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { getAnalyticsSummary, getProcessingMetrics, syncDocumentStatus, getRecentReviews, getReviewerList, getDocumentStatusCounts } from '../api/lakeRcmApi';
+import { getAnalyticsSummary, getProcessingMetrics, getRecentReviews, getReviewerList, getDocumentStatusCounts } from '../api/lakeRcmApi';
 import DonutChart from '../components/DonutChart';
 import ProgressRing from '../components/ProgressRing';
 import ReviewsTable from '../components/ReviewsTable';
+import StatusSyncNotice, { useStatusSync } from './StatusSyncNotice';
 import './PhysicianDashboard.css';
 
 const LS_OVERVIEW_SHOW_AUTO = 'overview.reviews.showAutoVerified';
@@ -73,6 +74,16 @@ const PhysicianDashboard = () => {
     return window.localStorage.getItem(LS_OVERVIEW_SHOW_AUTO) === 'true';
   });
   const intervalRef = useRef(null);
+  // The accuracy cards' fade-in timer, cleared on unmount so it can't fire
+  // after the page is gone.
+  const fadeInTimerRef = useRef(null);
+  // False once the page has unmounted. A request can still resolve after
+  // that (the reviewer left mid-load): the page then drops its result or
+  // error, schedules nothing, and sends no follow-up reads. The requests are
+  // not aborted, so nothing reaches a catch and nothing logs as a failure.
+  const mountedRef = useRef(false);
+  const statusSync = useStatusSync();
+  const syncStatus = statusSync.sync;
 
   // Fetch reviews from Lakebase (fast path)
   const fetchReviews = useCallback(async (filters = {}, isRefresh = false) => {
@@ -89,46 +100,68 @@ const PhysicianDashboard = () => {
         if (params[k] === '' || params[k] === undefined) delete params[k];
       });
       const data = await getRecentReviews(params);
+      if (!mountedRef.current) return;
       setReviews(data.reviews || []);
       setReviewsTotalCount(data.total_count || 0);
       setReviewsOffset(data.offset || 0);
     } catch (err) {
+      if (!mountedRef.current) return;
       console.error('Failed to load reviews:', err);
       if (!isRefresh) setReviewsError(err.message || 'Failed to load recent reviews');
     } finally {
-      setReviewsLoading(false);
+      if (mountedRef.current) setReviewsLoading(false);
     }
   }, [selectedReviewer, showAutoVerified]);
 
   // Fetch accuracy from DBSQL (slow path). Dashboard-level metrics are
   // always all-reviewers — reviewer scoping only applies to the Recent
   // Reviews table below, not the summary accuracy / processing tiles.
-  const fetchAccuracy = useCallback(async (isRefresh = false) => {
+  const fetchAccuracy = useCallback(async (isRefresh = false, { skipSync = false } = {}) => {
     try {
       if (!isRefresh) {
         setAccuracyLoading(true);
         setAccuracyVisible(false);
       }
       setAccuracyError(null);
-      // Sync pipeline status from SDP gold table before fetching metrics
-      await syncDocumentStatus().catch(() => {});
+      // Sync pipeline status from SDP gold table before fetching metrics. A
+      // failed sync never rejects here: it raises the StatusSyncNotice and the
+      // metrics below still load.
+      if (!skipSync) await syncStatus();
+      // The page may have gone while the sync ran (or before a retry's
+      // re-read): don't start its reads.
+      if (!mountedRef.current) return;
       const [summaryData, metricsData, countsData] = await Promise.all([
         getAnalyticsSummary(undefined),
         getProcessingMetrics().catch(() => null),
         getDocumentStatusCounts(false).catch(() => null),
       ]);
+      if (!mountedRef.current) return;
       setSummary(summaryData);
       if (metricsData) setProcessingMetrics(metricsData);
       if (countsData) setStatusCounts(countsData);
       // Trigger fade-in animation
-      setTimeout(() => setAccuracyVisible(true), 50);
+      clearTimeout(fadeInTimerRef.current);
+      fadeInTimerRef.current = setTimeout(() => setAccuracyVisible(true), 50);
     } catch (err) {
+      if (!mountedRef.current) return;
       console.error('Failed to load accuracy:', err);
       if (!isRefresh) setAccuracyError(err.message || 'Failed to load extraction accuracy data');
     } finally {
-      setAccuracyLoading(false);
-      if (isRefresh) setRefreshing(false);
+      if (mountedRef.current) {
+        setAccuracyLoading(false);
+        if (isRefresh) setRefreshing(false);
+      }
     }
+  }, [syncStatus]);
+
+  // Set in the effect, not at render, so StrictMode's mount-unmount-mount in
+  // development ends with the page marked mounted.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearTimeout(fadeInTimerRef.current);
+    };
   }, []);
 
   // Accuracy loads once on mount and on explicit refresh. Reviewer
@@ -145,8 +178,12 @@ const PhysicianDashboard = () => {
 
   useEffect(() => {
     getReviewerList()
-      .then((data) => setReviewers(data.reviewers || []))
-      .catch((err) => console.error('Failed to load reviewers:', err));
+      .then((data) => {
+        if (mountedRef.current) setReviewers(data.reviewers || []);
+      })
+      .catch((err) => {
+        if (mountedRef.current) console.error('Failed to load reviewers:', err);
+      });
   }, []);
 
   // Auto-refresh
@@ -188,21 +225,31 @@ const PhysicianDashboard = () => {
     setReviewsError(null);
     getRecentReviews(params)
       .then((data) => {
+        if (!mountedRef.current) return;
         setReviews(data.reviews || []);
         setReviewsTotalCount(data.total_count || 0);
         setReviewsOffset(data.offset || 0);
       })
       .catch((err) => {
+        if (!mountedRef.current) return;
         console.error('Failed to load reviews:', err);
         setReviewsError(err.message || 'Failed to load recent reviews');
       })
-      .finally(() => setReviewsLoading(false));
+      .finally(() => {
+        if (mountedRef.current) setReviewsLoading(false);
+      });
   };
 
   const handleRefresh = () => {
     setRefreshing(true);
     fetchReviews(reviewFilters, true);
     fetchAccuracy(true);
+  };
+
+  // A normal load re-reads the tiles after syncing, so a successful retry
+  // does too, in the background and without syncing a second time.
+  const handleStatusSyncRetry = async () => {
+    if (await syncStatus()) fetchAccuracy(true, { skipSync: true });
   };
 
   // Derived values from summary (computed once)
@@ -262,6 +309,13 @@ const PhysicianDashboard = () => {
             </button>
           </div>
         </div>
+
+        <StatusSyncNotice
+          failed={statusSync.failed}
+          syncing={statusSync.syncing}
+          lastSuccessAt={statusSync.lastSuccessAt}
+          onRetry={handleStatusSyncRetry}
+        />
 
         {/* ─── Extraction Accuracy (loads with skeleton) ─── */}
         <div className="dashboard-section">

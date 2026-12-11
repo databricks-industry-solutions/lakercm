@@ -147,6 +147,13 @@ const DocumentDetailPage = ({ currentUser }) => {
   const [document, setDocument] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  // The route id whose load last finished, and the route id the per-document
+  // reset below last ran for. The render below shows the spinner until both
+  // match `documentId`: the first render with a new id cannot show the previous
+  // document's tree, and neither can a render that has B's load but not yet
+  // B's reset (see the reset effect).
+  const [loadedDocumentId, setLoadedDocumentId] = useState(null);
+  const [resetDocumentId, setResetDocumentId] = useState(null);
 
   const [comparisonData, setComparisonData] = useState(null);
   const [comparisonLoading, setComparisonLoading] = useState(false);
@@ -222,9 +229,38 @@ const DocumentDetailPage = ({ currentUser }) => {
     setCorrections({});
     setKgField(null);
     // A turn that was streaming about the PREVIOUS document must not leave this
-    // strip spinning over the next one: the pane aborts on unmount, but j/k
-    // changes only the route param, so nothing else clears it.
+    // strip spinning over the next one. The pane does unmount on a change (the
+    // loading branch below swaps the whole tree for a spinner) and aborts its
+    // stream, but that turn's `busy: false` comes from its `finally`, only after
+    // the aborted stream settles. This clears the strip at the change itself.
     setAgentActivity({ busy: false, tool: null, tier: null, tierSource: null });
+    // The image area remounts on a change (the loading branch below), but its
+    // state lives here: A's failed image must not hide B's, and A's natural size
+    // must not scale B's boxes before B's image has loaded.
+    setImageError(false);
+    setImageDimensions({ width: 0, height: 0 });
+    // Field keys are positional (`id:<n>`), so A's lock or hover names B's field
+    // at the same index: it would light, scroll to and connect a field the
+    // reviewer never picked, set where the arrow keys start, and swallow the
+    // first Esc.
+    setSelectedField(null);
+    setSelectedBboxIdx(null);
+    setHoveredField(null);
+    setHoveredBboxIdx(null);
+    // ReviewPanel and ReviewNotes remount on a change too, and both apply these
+    // on mount: A's approved verdict would fill B's review form, and A's note
+    // would be written into B's notes. On A they were applied and autosaved.
+    // This effect runs only after the first render with B's id has committed;
+    // the id check in the loading branch keeps that render on the spinner, so
+    // A's form is never on screen with B's id.
+    setProposedReview(null);
+    setAgentNote(null);
+    // Last, and in this same effect: every setter above is queued in one batch
+    // with this one, so a render that sees B here sees all of the resets. B's
+    // load can finish in a render of its own before this batch is applied (a
+    // fast load answered at a higher priority), and without this marker the
+    // loading branch would then open B's tree on A's proposal and note.
+    setResetDocumentId(documentId);
   }, [documentId]);
 
   // Queue navigation: prev/next IDs derived from a cached listDocuments call.
@@ -387,7 +423,10 @@ const DocumentDetailPage = ({ currentUser }) => {
       } catch (err) {
         if (!cancelled) setError(err.message || 'Failed to load document');
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+          setLoadedDocumentId(documentId);
+        }
       }
     };
 
@@ -397,24 +436,42 @@ const DocumentDetailPage = ({ currentUser }) => {
     };
   }, [documentId]);
 
-  const loadComparisons = async () => {
-    try {
-      setComparisonLoading(true);
-      setComparisonError(null);
-      const result = await getExtractionComparisons(documentId);
-      setComparisonData(result);
-    } catch (err) {
-      setComparisonError(err.message || 'Failed to load comparison data');
-    } finally {
-      setComparisonLoading(false);
-    }
-  };
+  // The panel's Retry bumps this rather than fetching itself, so every
+  // comparisons load runs in the effect below and its cleanup retires it. The
+  // page is not remounted between documents (see the reset effect above), so
+  // without that a slow response for the document the reviewer just left
+  // lands on the one they moved to.
+  const [comparisonReload, setComparisonReload] = useState(0);
+  const retryComparisons = useCallback(
+    () => setComparisonReload((n) => n + 1),
+    []
+  );
 
   useEffect(() => {
     if (!documentId) return;
-    loadComparisons();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [documentId]);
+    let cancelled = false;
+    const load = async () => {
+      try {
+        setComparisonLoading(true);
+        setComparisonError(null);
+        // Start empty: until this document's own comparisons arrive, the last
+        // document's rows, boxes and record must not show on this one.
+        setComparisonData(null);
+        const result = await getExtractionComparisons(documentId);
+        if (cancelled) return;
+        setComparisonData(result);
+      } catch (err) {
+        if (cancelled) return;
+        setComparisonError(err.message || 'Failed to load comparison data');
+      } finally {
+        if (!cancelled) setComparisonLoading(false);
+      }
+    };
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, [documentId, comparisonReload]);
 
   const record = comparisonData?.items?.[0] || null;
   const allElements = useMemo(() => {
@@ -959,7 +1016,19 @@ const DocumentDetailPage = ({ currentUser }) => {
     window.addEventListener('mouseup', onMouseUp);
   };
 
-  if (loading) {
+  // `loading` turns true only in the load effect, which runs after the first
+  // render with a new documentId has committed. Until then the previous
+  // document's ReviewPanel would still be on screen with its verdict and
+  // reasoning but with the new id, and Enter (or a click) in that window would
+  // submit them as the new document's review. Comparing ids here takes that
+  // tree down in the same commit as the id change. The reset check keeps it
+  // down until the reset effect's batch has been applied too: B's load and B's
+  // reset are separate batches, and React may apply the load's first.
+  if (
+    loading ||
+    loadedDocumentId !== documentId ||
+    resetDocumentId !== documentId
+  ) {
     return (
       <div className="detail-page">
         <div className="detail-loading">
@@ -1209,7 +1278,7 @@ const DocumentDetailPage = ({ currentUser }) => {
                   data={comparisonData}
                   loading={comparisonLoading}
                   error={comparisonError}
-                  onRetry={loadComparisons}
+                  onRetry={retryComparisons}
                   attribution={attribution}
                   hoveredField={hoveredField ?? kgField}
                   hoveredBboxIdx={hoveredBboxIdx}

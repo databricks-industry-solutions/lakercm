@@ -17,7 +17,7 @@ Search is Lakebase-only:
   * KEYWORD  — a generated `content_tsv tsvector` + GIN index (Postgres FTS).
     This is the shippable in-Lakebase keyword backend. The Lakebase Search
     `lakebase_text` (BM25) extension is a drop-in upgrade once that Beta is
-    enabled on the project (see docs/document-search.md); it is intentionally
+    enabled on the project; it is intentionally
     NOT created here so this migration stays deterministic (a failed
     CREATE EXTENSION would abort the migration transaction).
 

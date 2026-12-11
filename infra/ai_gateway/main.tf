@@ -27,16 +27,24 @@ locals {
     "databricks-claude-opus-5",
     "databricks-gpt-5-6-sol",
     "databricks-glm-5-3",
-    # NOT v4-pro-0813: that endpoint is DEPRECATED and the gateway 400s it
-    # ("This endpoint ... is deprecated"), so a fifth of every agent turn failed.
-    # Verified by direct invocation on 2026-09-30. Its serving-endpoints record
-    # still reads state.ready=READY, so only a real call surfaces this.
-    "databricks-deepseek-v4-1-flash",
+    # No DeepSeek. v4-pro-0813 is DEPRECATED, and the gateway 400s it ("This
+    # endpoint ... is deprecated"; direct invocation, 2026-09-30). v4-1-flash
+    # 404s with "Pay-per-token for this model is disabled" (staging's payload
+    # table, 2026-11-24), and the fallback didn't take over. Databricks'
+    # retired-models policy retired them on 2026-10-30 and 2026-11-19
+    # (pay-per-token). Each one failed a fifth of agent calls. Their
+    # serving-endpoints records still read state.ready=READY, so only a real
+    # call surfaces this.
     "databricks-kimi-k3",
   ]
-  traffic_percentage = 20 # 5 destinations × 20 = 100
-  fallback_model     = "databricks-claude-opus-5"
-  schema_ref         = "schemas/${var.catalog}.${var.schema}"
+  traffic_percentage = 25 # 4 destinations × 25 = 100
+  # Tried in this order after a primary fails. Opus 5 is also a primary, so
+  # GPT-5.6 Sol (another provider) covers a 429 on it.
+  fallback_models = [
+    "databricks-claude-opus-5",
+    "databricks-gpt-5-6-sol",
+  ]
+  schema_ref = "schemas/${var.catalog}.${var.schema}"
 }
 
 resource "databricks_ai_gateway_model_service" "agent_llm" {
@@ -66,12 +74,12 @@ resource "databricks_ai_gateway_model_service" "agent_llm" {
       ]
       fallback = {
         destinations = [
-          {
+          for m in local.fallback_models : {
             destination_type   = "DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL"
-            name               = "system.ai.${local.fallback_model}"
+            name               = "system.ai.${m}"
             traffic_percentage = 0
             pay_per_token_config = {
-              model = "models/system.ai.${local.fallback_model}"
+              model = "models/system.ai.${m}"
             }
           }
         ]

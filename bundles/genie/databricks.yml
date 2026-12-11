@@ -5,18 +5,19 @@
 # DAB `genie_spaces` resource over the analytics gold layer (pipelines bundle).
 #
 # REQUIRES Databricks CLI >= 1.3.0: genie_spaces is a direct-deployment-engine
-# resource (no Terraform provider equivalent). This bundle was born on
-# `engine: direct`; the sibling bundles keep their original terraform engine
-# and state — do not copy `engine: direct` to them without running
-# `databricks bundle deployment migrate` first.
+# resource (no Terraform provider equivalent), so this bundle pins
+# `engine: direct`, as bundles/ai_gateway does for `model_services`. The
+# other bundles pin no engine and deploy on the CLI's default, which is
+# direct as of CLI 1.14.0.
 #
 # Space content (tables, instructions, examples, benchmarks) is NOT authored
 # here: scripts/genie_space_content.py remains the single source of truth, and
 # the `genie_render` pre-step (scripts/render_genie_space.py) materializes it
 # to lakercm.geniespace.json (gitignored) for the resource's file_path.
 #
-# The prod space was ADOPTED, not created, via one-time:
-#   databricks bundle deployment bind lakercm_genie_space <space-id> -t prod
+# To adopt an existing space instead of creating one, bind it once before the
+# first deploy:
+#   databricks bundle deployment bind lakercm_genie_space <space-id> -t <target>
 # `bundle destroy` TRASHES the space (conversation + eval-run history) —
 # `bundle deployment unbind` is the safe detach.
 # =============================================================================

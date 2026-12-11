@@ -6,13 +6,15 @@
 # CLI >= 0.283.0 propagates them via the Apps Deploy API. Verified live
 # (2026-06-10 spike): deployment config OVERRIDES this file's env wholesale.
 #
-# Only two things live here:
-#   1. The on-behalf-of-user authorization block — it has NO bundle-config
-#      equivalent (the apps `user_api_scopes` field rejects all-apis /
-#      offline_access; it wants granular package.service:permission scopes).
-#   2. A fallback command, so an out-of-band `databricks apps deploy` (which
-#      DROPS the bundle's deployment config — proven in the same spike) still
-#      boots a pod that fails loudly on missing env instead of not booting.
+# Only a fallback command lives here, so an out-of-band `databricks apps deploy`
+# (which DROPS the bundle's deployment config — proven in the same spike) still
+# boots a pod that fails loudly on missing env instead of not booting.
+#
+# User authorization runs on the platform's default identity scopes
+# (iam.current-user:read, iam.access-control:read): the admin check's SCIM /Me
+# call (services/admin_auth.py) needs nothing more. A feature that calls a
+# Databricks API as the signed-in user adds that API's scope to
+# `user_api_scopes` in bundles/apps/resources/app.yml, never here.
 #
 # Pod rolls MUST go through `databricks bundle run` (or scripts/deploy_all.py,
 # which does) — never raw `databricks apps deploy`.
@@ -27,9 +29,3 @@ command:
   - "0.0.0.0"
   - --port
   - "8000"
-
-permissions:
-  - permission: user_access_token_authorization
-    scopes:
-      - all-apis
-      - offline_access

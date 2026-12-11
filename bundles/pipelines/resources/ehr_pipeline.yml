@@ -1,0 +1,154 @@
+# =============================================================================
+# SDP Pipeline Resources - Synthetic EHR
+# =============================================================================
+# FHIR R4 NDJSON from the ehr_input volume (synthetic_data/generate_ehr.py
+# writes it) -> bronze_ehr_fhir (STREAMING TABLE, Auto Loader, one row per
+# line) -> 13 silver_ehr_* MATERIALIZED VIEWs (typed columns, newest version
+# per id) -> the gold_ehr_* MATERIALIZED VIEWs (the gold contract, joined to
+# the seeded ref_* code sets, plus the encounter context over them).
+#
+# Its own pipeline, not flows in the documents pipeline: that one runs on
+# every upload and ingest tick, so an EHR failure there would fail document
+# ingestion (the reviewer app's hot path). It reads nothing from the other two
+# pipelines and they read nothing from it.
+#
+# Its SQL lives in its own folder, pipelines/ehr/{bronze,silver,gold}/ (the
+# denials SQL is in pipelines/denials/), so agent_app/tests/_ddl_names.py
+# leaves it out of the leak scorer's banned names by folder (SCAN_EXCLUSIONS)
+# until the first slice that gives the review agent a read path to it.
+#
+# A cold environment's first deploy has no gold tables yet: the pipelines
+# bundle's layer:ehr_bootstrap post-step (scripts/ehr_bootstrap.py) runs one
+# update of this pipeline, so governance_layer can create the secure views.
+#
+# Mode: triggered. Started by the generator job's ehr_refresh task
+# (scripts/run_pipeline_by_name.py finds it by NAME at run time, so the jobs
+# bundle declares no lookup:). Nothing in the apps starts it, so the reviewer
+# SP gets no CAN_RUN.
+# =============================================================================
+
+resources:
+  pipelines:
+    ehr_pipeline:
+      name: ${var.ehr_pipeline_name}
+      catalog: ${var.catalog}
+      target: ${var.lakercm_schema}
+      serverless: true
+      edition: ADVANCED
+      channel: CURRENT
+      photon: true
+      continuous: false
+      event_log:
+        catalog: ${var.catalog}
+        schema: ${var.lakercm_schema}
+        name: ehr_pipeline_events
+
+      libraries:
+        - file:
+            path: ../../../pipelines/ehr/bronze/bronze_ehr_fhir.sql
+        - file:
+            path: ../../../pipelines/ehr/silver/silver_ehr_patients.sql
+        - file:
+            path: ../../../pipelines/ehr/silver/silver_ehr_practitioners.sql
+        - file:
+            path: ../../../pipelines/ehr/silver/silver_ehr_practitioner_roles.sql
+        - file:
+            path: ../../../pipelines/ehr/silver/silver_ehr_organizations.sql
+        - file:
+            path: ../../../pipelines/ehr/silver/silver_ehr_insurance_plans.sql
+        - file:
+            path: ../../../pipelines/ehr/silver/silver_ehr_coverage.sql
+        - file:
+            path: ../../../pipelines/ehr/silver/silver_ehr_episodes.sql
+        - file:
+            path: ../../../pipelines/ehr/silver/silver_ehr_encounters.sql
+        - file:
+            path: ../../../pipelines/ehr/silver/silver_ehr_encounter_diagnoses.sql
+        - file:
+            path: ../../../pipelines/ehr/silver/silver_ehr_conditions.sql
+        - file:
+            path: ../../../pipelines/ehr/silver/silver_ehr_procedures.sql
+        - file:
+            path: ../../../pipelines/ehr/silver/silver_ehr_medication_requests.sql
+        - file:
+            path: ../../../pipelines/ehr/silver/silver_ehr_observations.sql
+        # The gold_ehr_* tables, then the encounter context. Readers get their
+        # gold_ehr_*_secure views (create_governance_layer.py), never these.
+        - file:
+            path: ../../../pipelines/ehr/gold/gold_ehr_patients.sql
+        - file:
+            path: ../../../pipelines/ehr/gold/gold_ehr_providers.sql
+        - file:
+            path: ../../../pipelines/ehr/gold/gold_ehr_organizations.sql
+        - file:
+            path: ../../../pipelines/ehr/gold/gold_ehr_payers.sql
+        - file:
+            path: ../../../pipelines/ehr/gold/gold_ehr_plans.sql
+        - file:
+            path: ../../../pipelines/ehr/gold/gold_ehr_coverage.sql
+        - file:
+            path: ../../../pipelines/ehr/gold/gold_ehr_encounters.sql
+        - file:
+            path: ../../../pipelines/ehr/gold/gold_ehr_conditions.sql
+        - file:
+            path: ../../../pipelines/ehr/gold/gold_ehr_procedures.sql
+        - file:
+            path: ../../../pipelines/ehr/gold/gold_ehr_medications.sql
+        - file:
+            path: ../../../pipelines/ehr/gold/gold_ehr_observations.sql
+        - file:
+            path: ../../../pipelines/ehr/gold/gold_ehr_encounter_context.sql
+
+      configuration:
+        pipelines.environmentVersion: "4"
+        # The volume ROOT, not fhir/: a fresh environment whose volume has no
+        # fhir/ folder yet still resolves, and read_files recurses into
+        # fhir/<batch_id>/.
+        ehr_input_volume_path: ${var.ehr_input_volume_path}
+        # For the gold joins to the seeded code sets (ref_icd10_cm,
+        # ref_cpt_hcpcs, ref_loinc, ref_rxnorm, ref_charge_master) and the
+        # encounter context's join to ref_payer_policy. Silver reads no
+        # reference table.
+        ref_catalog: ${var.catalog}
+        ref_schema: ${var.lakercm_schema}
+
+      development: true
+
+      notifications:
+        - email_recipients:
+            - ${var.notifications_email}
+          alerts:
+            # The ehr_refresh task fails on a failed update and the job emails,
+            # so only per-flow errors alert here (as the documents pipeline).
+            - on-flow-failure
+
+      permissions:
+        - level: CAN_MANAGE
+          user_name: ${var.user_email}
+        - level: CAN_VIEW
+          group_name: users
+
+targets:
+  dev:
+    resources:
+      pipelines:
+        ehr_pipeline:
+          development: true
+          event_log:
+            catalog: ${var.catalog}
+            schema: ${var.lakercm_schema}
+            name: ehr_pipeline_events_dev
+
+  # staging runs prod's settings (bundles/_shared/targets.yml), so it copies
+  # prod's block; scripts/tests/test_staging_target.py keeps the two equal.
+  staging:
+    resources:
+      pipelines:
+        ehr_pipeline:
+          development: false
+
+  prod:
+    resources:
+      pipelines:
+        ehr_pipeline:
+          development: false

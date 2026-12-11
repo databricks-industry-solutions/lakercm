@@ -81,6 +81,26 @@ describe('KnowledgeGraphPanel', () => {
     expect(hub.getAttribute('title')).toBe(READY.node)
   })
 
+  it('keeps the part of a long hub name that says which document it is', async () => {
+    // A fixed-length tail made "...-0002-prior-authorization.pdf" read
+    // "…authorization.pdf". The hub drops what it shares with its linked
+    // documents instead, so the number survives.
+    getDocumentKgNeighbourhood.mockResolvedValue({
+      ...READY,
+      node: 'synthetic-20260930-0002-prior-authorization.pdf',
+      linked: {
+        'documentsPatient:837274cc5d1a635f': {
+          total: 1,
+          documents: [{ name: 'synthetic-20260930-0001-lab-results.pdf', id: 'a' }],
+        },
+      },
+    })
+    const { container } = await ready()
+    expect(container.querySelector('.kg-hub-name').textContent).toBe(
+      '…0002-prior-authorization.pdf'
+    )
+  })
+
   it('puts the patient spoke first, so it is the one the eye lands on', async () => {
     const { container } = await ready()
     const first = container.querySelector('.kg-node')

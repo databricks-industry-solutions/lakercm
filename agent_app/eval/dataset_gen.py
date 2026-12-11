@@ -75,11 +75,12 @@ def _counts(processing, pending, reviewed, auto_verified, failed):
     }
 
 
-def _status_list(status, docs):
+def _status_list(status, docs, total=None):
     """get_documents_by_status output (with status arg — list mode)."""
     return {
         "status": status,
-        "count": len(docs),
+        "total": len(docs) if total is None else total,
+        "listed": len(docs),
         "auto_verify_threshold": THRESHOLD,
         "documents": docs,
     }
@@ -212,7 +213,7 @@ def _facts_from_fixture(tool: str, fx: dict) -> list[str]:
         if "total" in fx:
             f.append(f"{fx['total']} documents in total")
     elif tool == "get_documents_by_status":
-        f.append(f"{fx['count']} documents are {fx.get('status')}")
+        f.append(f"{fx['total']} documents are {fx.get('status')}")
         f += [d["document_name"] for d in fx.get("documents", [])[:3]]
     elif tool == "search_documents":
         f.append(f"{fx['count']} matching documents")

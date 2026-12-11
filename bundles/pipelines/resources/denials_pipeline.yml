@@ -1,0 +1,143 @@
+# =============================================================================
+# SDP Pipeline Resources - Denials feed
+# =============================================================================
+# A synthetic 835-style remittance feed for five fictional payers, generated
+# deterministically as of the feed clock (denials_feed_clock, one row):
+#
+#   denials_feed_clock --(as_of_date)--> bronze_remit_feed_synth
+#     -> silver_claim_lines (837) | silver_remit_adjudications (835)
+#        | silver_denial_appeals
+#     -> fact_claim_line, fact_denial_appeal (gold)
+#
+# Every dataset is a materialized view: a refresh is a full recompute, a pure
+# function of the reference tables and the clock.
+#
+# The name has no _shared variable: the pipelines bundle's
+# `layer:create_denials_rca_layer` post step finds this pipeline by its name
+# prefix plus catalog and schema, sets the clock and runs one update when the
+# feed is stale (at most once per UTC day). On dev and staging that ensure
+# step is what keeps the feed fresh; the daily job below is paused there
+# (schedule_pause_status) and runs on prod.
+#
+# The job lives in THIS bundle, so it references the pipeline's id directly,
+# with no cross-bundle lookup.
+# =============================================================================
+
+resources:
+  pipelines:
+    denials_pipeline:
+      name: lakercm-denials-pipeline${var.name_suffix}
+      catalog: ${var.catalog}
+      target: ${var.lakercm_schema}
+      serverless: true
+      edition: ADVANCED
+      channel: CURRENT
+      photon: true
+      event_log:
+        catalog: ${var.catalog}
+        schema: ${var.lakercm_schema}
+        name: denials_pipeline_events
+
+      libraries:
+        - file:
+            path: ../../../pipelines/denials/bronze/bronze_remit_feed_synth.sql
+        - file:
+            path: ../../../pipelines/denials/silver/silver_claim_lines.sql
+        - file:
+            path: ../../../pipelines/denials/silver/silver_remit_adjudications.sql
+        - file:
+            path: ../../../pipelines/denials/silver/silver_denial_appeals.sql
+        - file:
+            path: ../../../pipelines/denials/gold/gold_fact_claim_line.sql
+        - file:
+            path: ../../../pipelines/denials/gold/gold_fact_denial_appeal.sql
+
+      configuration:
+        pipelines.environmentVersion: "4"
+        # The seeded reference tables (reference_data bundle).
+        ref_catalog: ${var.catalog}
+        ref_schema: ${var.lakercm_schema}
+        # Written by scripts/denials_feed_clock.py (the job's set_clock task)
+        # and by the deploy's ensure step, never by this pipeline.
+        denials_clock_table: ${var.catalog}.${var.lakercm_schema}.denials_feed_clock
+
+      development: true
+      # Triggered: by the job below, and by the deploy's ensure step.
+      continuous: false
+
+      notifications:
+        - email_recipients:
+            - ${var.notifications_email}
+          alerts:
+            - on-update-failure
+            - on-flow-failure
+
+      permissions:
+        - level: CAN_MANAGE
+          user_name: ${var.user_email}
+        - level: CAN_VIEW
+          group_name: users
+
+  jobs:
+    lakercm_denials_refresh:
+      name: lakercm-denials-refresh${var.name_suffix}
+      description: >-
+        Moves the denials feed clock to today (UTC) and refreshes the denials
+        pipeline, so the synthetic remittance feed runs through yesterday.
+        Daily on prod; paused on dev and staging, where the deploy's ensure
+        step refreshes the feed instead.
+      tasks:
+        - task_key: set_clock
+          spark_python_task:
+            python_file: ../../../scripts/denials_feed_clock.py
+            parameters:
+              - --catalog
+              - ${var.catalog}
+              - --schema
+              - ${var.lakercm_schema}
+          environment_key: denials_clock
+        - task_key: refresh
+          depends_on:
+            - task_key: set_clock
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.denials_pipeline.id}
+            full_refresh: false
+      environments:
+        - environment_key: denials_clock
+          spec:
+            # Spark SQL only: no extra dependencies.
+            environment_version: "4"
+      schedule:
+        quartz_cron_expression: "0 30 5 * * ?"
+        timezone_id: America/New_York
+        pause_status: ${var.schedule_pause_status}
+      max_concurrent_runs: 1
+      email_notifications:
+        on_failure:
+          - ${var.notifications_email}
+      permissions:
+        - level: CAN_MANAGE
+          user_name: ${var.user_email}
+
+targets:
+  dev:
+    resources:
+      pipelines:
+        denials_pipeline:
+          development: true
+          event_log:
+            catalog: ${var.catalog}
+            schema: ${var.lakercm_schema}
+            name: denials_pipeline_events_dev
+
+  staging:
+    resources:
+      pipelines:
+        denials_pipeline:
+          development: false
+
+  prod:
+    resources:
+      pipelines:
+        denials_pipeline:
+          development: false

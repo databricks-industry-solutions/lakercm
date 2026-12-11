@@ -1,5 +1,10 @@
-# Genie space over the analytics gold layer (dim_document, fact_review,
+# Genie space over the analytics gold layer (dim_document_secure, fact_review,
 # fact_document_processing + review_metrics/document_ops_metrics metric views).
+#
+# A space queries AS THE ASKER, so each asker needs SELECT on every object it
+# registers. Account users hold USE_SCHEMA only on the schema, and
+# SELECT per object, granted by the script that creates the object
+# (create_governance_layer.py, create_semantic_layer.py READER_METRIC_VIEWS).
 #
 # title/description must stay byte-identical to SPACE_TITLE/SPACE_DESCRIPTION
 # in scripts/genie_space_content.py — the genie_verify post-step asserts this.

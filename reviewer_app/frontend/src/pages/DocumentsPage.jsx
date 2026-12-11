@@ -5,9 +5,9 @@ import {
   uploadDocument,
   listDocuments as listDocumentsApi,
   deleteDocument as deleteDocumentApi,
-  syncDocumentStatus,
   getReviewDraftIds,
 } from '../api/lakeRcmApi';
+import StatusSyncNotice, { useStatusSync } from './StatusSyncNotice';
 import './DocumentsPage.css';
 
 const LIST_POLL_INTERVAL_MS = 15000;
@@ -46,6 +46,8 @@ const DocumentsPage = () => {
   });
   const pollRef = useRef(null);
   const searchTimerRef = useRef(null);
+  const statusSync = useStatusSync();
+  const syncStatus = statusSync.sync;
 
   const documentTypes = [
     'All Types',
@@ -88,18 +90,21 @@ const DocumentsPage = () => {
 
   // Best-effort sync: promotes processing -> pending / auto_verified based
   // on the gold MV. Also promotes already-'pending' docs to auto_verified
-  // once the MV catches up (closes the MV-refresh race).
+  // once the MV catches up (closes the MV-refresh race). A failed sync never
+  // rejects here: it raises the StatusSyncNotice and the list still loads.
   const syncThenFetch = useCallback(
     async ({ silent = false } = {}) => {
-      try {
-        await syncDocumentStatus();
-      } catch (err) {
-        console.warn('sync-status failed (non-fatal):', err);
-      }
+      await syncStatus();
       await fetchDocuments({ silent });
     },
-    [fetchDocuments]
+    [syncStatus, fetchDocuments]
   );
+
+  // A normal sync is followed by a list re-read, so a successful retry is
+  // too; silent, so the cards already on screen are not blanked.
+  const handleStatusSyncRetry = async () => {
+    if (await syncStatus()) await fetchDocuments({ silent: true });
+  };
 
   useEffect(() => {
     syncThenFetch();
@@ -234,6 +239,12 @@ const DocumentsPage = () => {
         )}
 
         <div className="page-content">
+        <StatusSyncNotice
+          failed={statusSync.failed}
+          syncing={statusSync.syncing}
+          lastSuccessAt={statusSync.lastSuccessAt}
+          onRetry={handleStatusSyncRetry}
+        />
         <div className="tabs-container">
           <div className="tabs">
             <button

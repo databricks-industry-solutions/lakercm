@@ -1,0 +1,84 @@
+# =============================================================================
+# LakeRCM — preview slots' MLflow experiments
+# =============================================================================
+# One linked traces experiment per factory preview slot, kept OUTSIDE the
+# slot's teardown: `factory_preview destroy` destroys only the apps bundle
+# (bundles/apps, targets pv1-3), so a slot's experiment keeps its id, its
+# history and its Unity Catalog tables from one slot use to the next.
+#
+#   - Deployed by scripts/factory_preview.py only, BEFORE the apps bundle, and
+#     through the plan guard (scripts/bundle_plan.py): it plans, checks, then
+#     `bundle deploy --plan` applies that same file. A create is allowed only
+#     while the target has no state here (the first deploy of that slot). A
+#     create with state means a lost experiment: the deploy stops for a
+#     person to decide, never an automatic re-create.
+#   - Never by the deploy pipeline: it isn't in scripts/bundle_registry.py,
+#     its deploy order or its pre-check. It sits one level down
+#     (bundles/slots/mlflow), so CI's
+#     `bundles/*/` validate loop never finds it. Its offline tests are in
+#     scripts/tests/test_slot_experiments.py.
+#   - Its own state per slot: root_path ~/.bundle/lakercm-mlflow-slots/pvN.
+#     It includes nothing from bundles/_shared, so it has no dev, staging or
+#     prod target.
+#   - No grants and no permissions here. The deploying identity owns the
+#     experiment. The slot agent's CAN_EDIT on it and MODIFY + SELECT on its 4
+#     tables are app resources in bundles/apps (re-applied on every apps
+#     deploy to whichever SP the slot app has then).
+#   - The prefix is pvN_agent_traces in dev's schema: never dev's agent_traces
+#     (slot turns would reach dev's alerts, dashboard and GEPA), and not
+#     agent_traces_pvN (it would match `LIKE 'agent_traces%'`).
+#   - The name is the apps bundle's MLFLOW_EXPERIMENT_NAME for the slot:
+#     ${var.mlflow_experiment_path}${var.name_suffix} = /Shared/lakercm/slot-traces_pvN
+#     (pinned by the tests). Not /Shared/lakercm/traces_pvN: a mixed deploy once
+#     left a plain, unlinked experiment under that name, and a create over an
+#     existing name is refused, never adopted.
+# =============================================================================
+
+bundle:
+  name: lakercm-mlflow-slots
+  # Explicit: new state, no migration, and `bundle deploy --plan` is
+  # direct-engine only on CLI 1.17.0.
+  engine: direct
+
+variables:
+  # dev's data plane, from the dev GitHub Environment (BUNDLE_VAR_catalog,
+  # BUNDLE_VAR_lakercm_schema, as factory_preview sets them for the apps
+  # bundle). No defaults: a slot must never fall back to another catalog.
+  catalog:
+    description: "dev's catalog (the dev GitHub Environment's CATALOG)"
+  lakercm_schema:
+    description: "dev's schema (the dev GitHub Environment's LAKERCM_SCHEMA)"
+  app_warehouse_name:
+    description: "dev's standard SQL warehouse: the experiment's monitoring warehouse"
+    default: "lakercm_sql_warehouse_dev"
+  slot_warehouse_id:
+    description: "ID of dev's standard SQL warehouse (resolved by name)"
+    lookup:
+      warehouse: ${var.app_warehouse_name}
+
+resources:
+  experiments:
+    slot_traces_experiment:
+      name: /Shared/lakercm/slot-traces_${bundle.target}
+      # Create-only: it can't change after the experiment exists.
+      trace_location:
+        uc_trace_location:
+          catalog: ${var.catalog}
+          schema: ${var.lakercm_schema}
+          table_prefix: ${bundle.target}_agent_traces
+      tags:
+        # The standard warehouse, never the RT one: monitoring and the
+        # Overview charts query the trace tables through it.
+        - key: mlflow.monitoring.sqlWarehouseId
+          value: ${var.slot_warehouse_id}
+
+targets:
+  pv1:
+    workspace:
+      root_path: "~/.bundle/${bundle.name}/${bundle.target}"
+  pv2:
+    workspace:
+      root_path: "~/.bundle/${bundle.name}/${bundle.target}"
+  pv3:
+    workspace:
+      root_path: "~/.bundle/${bundle.name}/${bundle.target}"

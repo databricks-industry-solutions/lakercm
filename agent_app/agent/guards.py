@@ -4,7 +4,7 @@ Input/output guards for the LakeRCM agent — OWASP LLM Top 10 controls.
 WHY THIS MODULE EXISTS (what the gateway does NOT cover)
 --------------------------------------------------------
 The agent talks to a Unity AI Gateway model service (see agent/llm.py and
-infra/ai_gateway/main.tf). The gateway is the right place for centrally-enforced
+bundles/ai_gateway/resources/agent_llm.yml). The gateway is the right place for centrally-enforced
 PII and safety policy, but it leaves three gaps this module closes:
 
 1. **Indirect prompt injection (OWASP LLM01) is not a PII/safety problem.**

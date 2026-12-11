@@ -86,6 +86,12 @@ def _get_summarizer() -> ChatOpenAI | None:
     global _summarizer_cache
     if _summarizer_cache is not None:
         return _summarizer_cache
+    # disable_streaming: the summary is never shown, it's stored. On the AG-UI
+    # path the graph runs under astream_events, which makes every chat model
+    # stream unless it opts out, and ag_ui_langgraph turns any node's
+    # on_chat_model_stream into TEXT_MESSAGE_CONTENT (it filters on the
+    # "emit-messages" metadata, not the node). Without this, a long /chat
+    # conversation showed the summary as a message before the answer.
     try:
         if settings.agent_llm_use_responses_api:
             # Match the agent's /responses routing so the summarizer works no
@@ -98,9 +104,12 @@ def _get_summarizer() -> ChatOpenAI | None:
                 max_tokens=MAX_SUMMARY_TOKENS,
                 use_responses_api=True,
                 reasoning_effort="low",
+                disable_streaming=True,
             )
         else:
-            _summarizer_cache = build_chat_openai(max_tokens=MAX_SUMMARY_TOKENS)
+            _summarizer_cache = build_chat_openai(
+                max_tokens=MAX_SUMMARY_TOKENS, disable_streaming=True
+            )
         return _summarizer_cache
     except Exception as e:
         logger.warning("Failed to build summarizer LLM: %s", e)
@@ -342,8 +351,11 @@ def _repair_tool_call_integrity(msgs: list[BaseMessage]) -> list[BaseMessage]:
                     repaired.append(
                         ToolMessage(
                             content=(
-                                "Tool call did not complete — it was interrupted "
-                                "in an earlier turn. Continue without its result."
+                                "Tool call was interrupted in an earlier turn and "
+                                "its result was lost. It may still have run: before "
+                                "repeating a call that saves or deletes something, "
+                                "check whether it already did. A call that only "
+                                "reads is safe to repeat."
                             ),
                             tool_call_id=tc_id,
                             name=tc.get("name", "") or "",
@@ -582,10 +594,13 @@ def post_model_hook(state: dict) -> dict:
     Two channels:
 
     1. **State field `last_trace_id`** — written into LangGraph state.
-       Kept for the future when ag_ui_langgraph emits custom state fields
-       in `STATE_SNAPSHOT` (its 0.0.35 release filters the snapshot down
-       to `{messages, tools}` so this field doesn't currently reach the
-       client through that path; harmless to keep).
+       ag_ui_langgraph 0.0.35 builds `STATE_SNAPSHOT` from the graph's
+       output-schema keys, which with AgentState include this field and
+       `summary` (a library probe shows both reach the client; the deployed
+       app isn't checked). The client reads only `last_trace_id` from
+       snapshots (reviewer_app chatApi.js), as a fallback to channel 2.
+       An older note here said 0.0.35 filters the snapshot down to
+       `{messages, tools}`; it doesn't for this state schema.
     2. **LangChain `on_custom_event` callback** — emitted via
        `dispatch_custom_event("trace_marker", {trace_id})`. ag_ui_langgraph
        forwards this through its astream_events bridge as a `RAW` AG-UI

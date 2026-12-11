@@ -7,8 +7,8 @@
 #
 # The OntoBricks source is NOT committed (Databricks License). It is fetched at
 # a pinned SHA (ontobricks.lock.json) into the gitignored build/ontobricks/ by
-# scripts/fetch_ontobricks_source.py — the `ontobricks_source` pre-step, and a
-# CI step before `bundle validate` (see .github/workflows/ci.yml). The app's
+# scripts/fetch_ontobricks_source.py — the `ontobricks_source` pre-step; run it
+# yourself before a standalone `bundle validate`. The app's
 # source_code_path points into that fetched tree; sync force-includes it.
 #
 # Deploys on the CLI's default direct engine (like the apps bundle); deploy_all
@@ -27,7 +27,7 @@ variables:
   # Local lookup (the CLI eagerly resolves every declared lookup, so it lives
   # HERE, not in _shared/variables.yml). OntoBricks builds run mappings + COPY
   # + materialization, so it uses the STANDARD warehouse, never the read-only
-  # Reyden (Lakehouse//RT) one.
+  # Lakehouse//RT one.
   ontobricks_app_warehouse_id:
     description: "ID of the standard SQL warehouse OntoBricks builds on (resolved by name)."
     lookup:

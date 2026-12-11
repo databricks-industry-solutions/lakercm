@@ -24,9 +24,8 @@
 #   3. Generic with default   — workspace-portable values.
 #
 # Laptop:  ~/.lakercm/<target>.env, sourced by scripts/deploy.sh
-#          (template: .env.example; see docs/local-dev-setup.md).
-# CI:      GitHub Environment variables, exported as BUNDLE_VAR_* by
-#          scripts/export_bundle_vars.py.
+#          (template: .env.example; see AGENTS.md).
+# CI:      the CI system's variables, exported as BUNDLE_VAR_*.
 # =============================================================================
 
 variables:
@@ -44,8 +43,12 @@ variables:
     description: "Recipient for operational alert/job/pipeline email. Decoupled from user_email (the owner/deployer identity) so pages can target a team alias/DL without changing resource ownership, and so each environment routes independently. Set BUNDLE_VAR_notifications_email per target; defaults to user_email so any environment works unconfigured."
     default: ${var.user_email}
 
+  demos_owner_user_name:
+    description: "User name of the Denial Trends demo's owner (the dev-only demos bundle). Its Genie space, dashboard and alert stay in this user's folder, where their access is inherited from; the alert notifies and runs as this user. Only the dev-only demos bundle reads it, and this release doesn't ship that bundle. Empty by default, and the demos bundle refuses to deploy while it is (demos_bind)."
+    default: ""
+
   alert_notification_destination_id:
-    description: "Optional Databricks Notification Destination ID (Slack / PagerDuty / email group) for alert + job routing. Empty = email only. Wire per-target via the opt-in override documented in docs/plans/monitoring-email-flood-hotfix-handoff.md."
+    description: "Optional Databricks Notification Destination ID (Slack / PagerDuty / email group) for alert + job routing. Empty = email only. Set it per target with BUNDLE_VAR_alert_notification_destination_id."
     default: ""
 
   lakebase_pg_host:
@@ -104,6 +107,15 @@ variables:
   agent_llm_use_responses_api:
     description: "Route agent LLM calls via the gateway /responses API (true) vs legacy /chat/completions (false). /responses is required for uniform reasoning across the blend and for gpt-5-6-sol tool-calling. Carried to the app as LLM_USE_RESPONSES_API."
     default: "true"
+  agent_preview_fault:
+    description: "Preview-only fault switch for live failure tests (agent_app/services/preview_fault.py). \"none\" = off (default; an app env var cannot be empty). \"checkpointer_init\" fails every Lakebase checkpointer init attempt (the agent serves, /health reads ephemeral / checkpointer_init_failed); \"startup\" fails the agent's startup so the app never reaches RUNNING. Honored only when the platform-set DATABRICKS_APP_NAME is lakercm-agent-pv1..pv3; ignored on dev and prod whatever it says. Only scripts/factory_preview.sh overrides it. Carried as LAKERCM_PREVIEW_FAULT."
+    default: "none"
+  reviewer_preview_fault:
+    description: "Preview-only warehouse fault switch for the statement deadline's live proof (reviewer_app/services/preview_warehouse_fault.py). \"none\" = off (default; an app env var cannot be empty). \"slow\" swaps the one statement behind /api/analytics/processing-metrics for a fixed SELECT that can't finish, so the route answers 504 at the app's deadline and the statement is cancelled. Honored only when the platform-set DATABRICKS_APP_NAME is lakercm-pv1..pv3; ignored on dev, staging and prod whatever it says. Only scripts/factory_preview.py overrides it, from build/factory_preview/<slot>.warehouse-fault. Carried as LAKERCM_PREVIEW_WAREHOUSE_FAULT."
+    default: "none"
+  agent_pg_appname_tag:
+    description: "Appended to the agent's PGAPPNAME (its Postgres application_name). Empty everywhere (dev and prod render PGAPPNAME = agent_app_name, as before) except staging, where scripts/deploy_all.py sets \"@<GITHUB_RUN_ID>-<GITHUB_RUN_ATTEMPT>\" for each run, so the deploy's post-roll check (verify_staging_agent_reads) can tell this run's agent sessions from an earlier deployment's. Never set in targets.yml."
+    default: ""
 
   # ---------------------------------------------------------------------------
   # Complexity-tiered model routing (feature-flagged; default OFF)
@@ -115,7 +127,7 @@ variables:
   # task). OFF → today's single-endpoint blend, byte-for-byte. Phase 1 (no new
   # infra) varies ONLY reasoning_effort on the existing blend; Phase 2 also sets
   # the per-tier model-service endpoints below once those gateway services are
-  # applied. See docs/complexity-tiered-model-routing.md.
+  # applied. See agent_app/agent/routing.py.
   agent_routing_enabled:
     description: "Master switch for complexity-tiered routing. false → the agent uses the single agent_llm_endpoint blend at agent_llm_effort (unchanged). Carried to the app as LLM_ROUTING_ENABLED."
     default: "false"
@@ -135,7 +147,7 @@ variables:
     description: "Shelf life (seconds) of a thread->tier pin. Upward-only re-pinning still holds within the window; past it the next turn re-decides, so a single escalation cannot hold a long-lived thread at the most expensive tier forever. 0 disables expiry. Carried as LLM_ROUTING_PIN_TTL_SECONDS."
     default: "1800"
   agent_llm_endpoint_low:
-    description: "Phase 2: fully-qualified UC name of the LOW-tier gateway model service (80/20 GPT-6 Luna / GLM-5.3 Flash, falling back to DeepSeek V4 Flash; no model is shared between tiers), declared in bundles/ai_gateway/resources/model_services.yml (dev only). \"none\" → LOW resolves exactly like MED (the agent reads \"none\" as unset; an app env var cannot be empty, the Apps deployment API rejects it). Set to ${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-low to activate. Carried as LLM_ENDPOINT_LOW."
+    description: "Phase 2: fully-qualified UC name of the LOW-tier gateway model service (80/20 GPT-6 Luna / GLM-5.3 Flash, no fallback since its retired DeepSeek V4 Flash (0731) was removed; no model is shared between tiers), declared in bundles/ai_gateway/resources/model_services.yml (dev only). \"none\" → LOW resolves exactly like MED (the agent reads \"none\" as unset; an app env var cannot be empty, the Apps deployment API rejects it). Set to ${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-low to activate. Carried as LLM_ENDPOINT_LOW."
     default: "none"
   agent_llm_endpoint_med:
     description: "Phase 2: fully-qualified UC name of the MED-tier gateway model service (80/20 GPT-6 Sol / Kimi K3, falling back to Gemini 3.8 Flash), declared in bundles/ai_gateway/resources/model_services.yml (dev only). \"none\" → use the existing blend (agent_llm_endpoint) and vary only effort. Set to ${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-med to activate (deterministic name; the service lives in another bundle and DABs has no cross-bundle resource references). Carried as LLM_ENDPOINT_MED."
@@ -144,7 +156,7 @@ variables:
     description: "Phase 2: fully-qualified UC name of the HIGH-tier gateway model service (80/20 Claude Opus 5.5 / GPT-6 Astra, falling back to Grok 4.6), declared in bundles/ai_gateway/resources/model_services.yml (dev only). \"none\" → use the existing blend. Set to ${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-high to activate. Carried as LLM_ENDPOINT_HIGH."
     default: "none"
   agent_effort_low:
-    description: "Reasoning effort for the low tier. Only ever sent to a dedicated low-tier service: routing clamps none/low to medium on the blend in code. OpenAI's guidance for low: efficient reasoning for tool-use/search/multi-step decisions while optimizing for speed and cost. Eval-gate tool-calling reliability before relying on it. The gateway maps effort per provider, and a mapping can reject the agent's 2000-token output cap: Claude Haiku 4.5 at low gets a 4096-token thinking budget and 400s. Re-run scripts/probe_tier_destinations.py after changing it. Carried as LLM_EFFORT_LOW."
+    description: "Reasoning effort for the low tier. Only ever sent to a dedicated low-tier service: routing clamps none/low to medium on the blend in code. OpenAI's guidance for low: efficient reasoning for tool-use/search/multi-step decisions while optimizing for speed and cost. Eval-gate tool-calling reliability before relying on it. The gateway maps effort per provider, and a mapping can reject the tier's output cap (agent_max_tokens_low): Claude Haiku 4.5 at low gets a 4096-token thinking budget and 400s under a 2000-token cap. Re-run scripts/probe_tier_destinations.py after changing it. Carried as LLM_EFFORT_LOW."
     default: "low"
   agent_effort_med:
     description: "Reasoning effort for the med tier. GPT-5.5's measured Pareto point on the Databricks coding-agent benchmark is at medium (83% at ~$0.88/task; high and xhigh scored LOWER). Never none/low on the blend (clamped in code). Keep Zhipu and DeepSeek models out of a medium tier: medium isn't one of their native levels, and on the gateway GLM-5.3 runs it like its default max. Re-run scripts/probe_tier_destinations.py after changing it. Carried as LLM_EFFORT_MED."
@@ -152,6 +164,24 @@ variables:
   agent_effort_high:
     description: "Reasoning effort for the high tier. Opus 4.8's measured Pareto points on the Databricks coding-agent benchmark: high 85% at ~$0.94/task, xhigh 90% at ~$2.21; max scored 81% at ~$3.62 (dominated) — so never max. xhigh is an eval-gated candidate. Re-run scripts/probe_tier_destinations.py after changing it. Carried as LLM_EFFORT_HIGH."
     default: "high"
+  agent_max_tokens_low:
+    description: "Output cap (max_tokens; max_output_tokens on the responses API) for the low tier's agent model calls. Reasoning tokens count against it, so it has to leave room for the tier's effort to reason and still answer: a reasoning-only call that hits the cap ends with no text. It applies only with a dedicated low-tier service; otherwise low uses the med values, like its effort. A turn that finishes under the cap costs the same. Re-run scripts/probe_tier_destinations.py after changing it. Carried as LLM_MAX_TOKENS_LOW."
+    default: "2000"
+  agent_max_tokens_med:
+    description: "Output cap for the med tier's agent model calls (see agent_max_tokens_low). Carried as LLM_MAX_TOKENS_MED."
+    default: "4000"
+  agent_max_tokens_high:
+    description: "Output cap for the high tier's agent model calls, and for every call when routing is off (those run at agent_llm_effort, high by default). The flat 2000 it replaces left tier-high turns ending at exactly 2,075 output tokens with no answer text. Carried as LLM_MAX_TOKENS_HIGH."
+    default: "8000"
+  agent_llm_timeout_low:
+    description: "Seconds the low tier's agent model calls may go without streaming a byte (each read of the response stream). It has to cover the longest silent stretch, a reasoning phase that streams no text, at the tier's cap. Sized for ~45 output tokens/s. Calls retry twice on a timeout. Carried as LLM_TIMEOUT_LOW."
+    default: "90"
+  agent_llm_timeout_med:
+    description: "Per-read timeout in seconds for the med tier's agent model calls (see agent_llm_timeout_low): 4000 tokens at ~45 tokens/s is ~89 s. Carried as LLM_TIMEOUT_MED."
+    default: "120"
+  agent_llm_timeout_high:
+    description: "Per-read timeout in seconds for the high tier's agent model calls, and for every call when routing is off (see agent_llm_timeout_low): 8000 tokens at ~45 tokens/s is ~178 s. The reviewer app reads it too, as AGENT_LLM_TIMEOUT_HIGH: its relays to the agent read for this plus 30 s (never under 120 s), so a silent reasoning stretch ends at the agent and not in the relay. Carried as LLM_TIMEOUT_HIGH."
+    default: "180"
 
   reviewer_sp_client_id:
     description: "OAuth client_id (UUID) of the service principal that runs the reviewer app. Also used as the Postgres role name for Lakebase OAuth."
@@ -188,7 +218,9 @@ variables:
   #
   # To ENABLE telemetry, override these in variable-overrides.json / BUNDLE_VAR_*
   # (build the table names from your workspace catalog — serverless vs classic —
-  # so no catalog is committed to YAML). See docs/local-dev-setup.md.
+  # so no catalog is committed to YAML). The destinations are JSON, so set them
+  # in bundles/apps/.databricks/bundle/<target>/variable-overrides.json
+  # (gitignored) rather than the env file.
 
   reviewer_telemetry_export_destinations:
     description: >-
@@ -207,7 +239,7 @@ variables:
       Agent app OTLP -> Unity Catalog export destinations (OPT-IN). Empty list
       = telemetry OFF (default). WARNING: agent_app_otel_spans carries LLM I/O
       (claim text) and MUST be granted IDENTICALLY to the restricted
-      agent_traces_otel_* tables — see docs/local-dev-setup.md.
+      agent_traces_otel_* tables, never more broadly.
     type: complex
     default: []
 
@@ -268,13 +300,13 @@ variables:
     description: "Standard serverless SQL warehouse: alerts, the observability dashboard, Genie, MLflow tracing, and every deploy-time SQL step (DDL, MERGE, GRANT). The only warehouse provisioning SQL may target."
     default: "lakercm_sql_warehouse"
 
-  # The Reyden (Lakehouse//RT) warehouse behind the interactive reads. It is
+  # The Lakehouse//RT warehouse behind the interactive reads. It is
   # read-only, so it takes none of app_warehouse_name's jobs; see AGENTS.md >
   # "Warehouses". A workspace without Lakehouse//RT sets rt_warehouse_type=PRO
   # and rt_warehouse_size=2X-Small (BUNDLE_VAR_* or the RT_WAREHOUSE_TYPE /
   # RT_WAREHOUSE_SIZE GitHub environment variables).
   rt_warehouse_name:
-    description: "Reyden (Lakehouse//RT) warehouse for the interactive read paths: reviewer analytics and the agent's analytics tools. Read-only: no DDL or DML may target it."
+    description: "Lakehouse//RT warehouse for the interactive read paths: reviewer analytics and the agent's analytics tools. Read-only: no DDL or DML may target it."
     default: "lakercm_rt_warehouse"
 
   rt_warehouse_type:
@@ -313,6 +345,10 @@ variables:
   ingest_trigger_pause_status:
     description: "pause_status for the documents file-arrival ingest trigger (and the analytics refresh chained off it). UNPAUSED on BOTH dev and prod — deliberately decoupled from schedule_pause_status so dev processes uploads/drops exactly like prod (the upload strategy is identical), while the cost-gating periodic crons stay paused in dev. Do not override per-target."
     default: "UNPAUSED"
+
+  trace_alert_pause_status:
+    description: "pause_status for the alerts that read the agent's trace tables (agent_traces_*, bundles/observability/resources/obs_alerts.yml). PAUSED unless the deploy sets it: the observability bundle's trace_alerts_gate pre-step (scripts/_deploy_lib.py Runner.gate_trace_alerts) exports UNPAUSED only when schedule_pause_status is UNPAUSED and every trace table the alerts read exists, and PAUSED on any error. An alert over a missing table is in ERROR on every run, and each run emails. Do not override per-target."
+    default: "PAUSED"
 
   app_name:
     description: "Reviewer app name"
@@ -364,6 +400,18 @@ variables:
     description: "Name of review analytics DLT pipeline"
     default: "lakercm-analytics-pipeline-${bundle.target}"
 
+  ehr_pipeline_name:
+    description: "Name of the synthetic EHR pipeline (bundles/pipelines/resources/ehr_pipeline.yml). Shared so the pipelines bundle that creates it and the jobs bundle's ehr_refresh task, which finds it by this name at run time (no lookup:), compute the same name."
+    default: "lakercm-ehr-pipeline-${bundle.target}"
+
+  documents_refresh_job_name:
+    description: "Name of the ingest job (lakercm_documents_refresh, jobs bundle). Shared so the jobs bundle that creates it and the apps bundle that looks its id up for the reviewer app compute the same name. A preview slot sets dev's (bundles/apps/databricks.yml)."
+    default: "lakercm-documents-refresh${var.name_suffix}"
+
+  ingest_poll_seconds:
+    description: "Seconds between the reviewer app's ingest-poll ticks (reviewer_app/services/ingest_poll.py), the safety net that runs lakercm-documents-refresh for files dropped straight into documents_input. 0 turns it off. Always off on a preview slot. Carried as INGEST_POLL_SECONDS."
+    default: "120"
+
   documents_input_volume_name:
     description: "Input volume name for all document uploads"
     default: "documents_input"
@@ -375,6 +423,14 @@ variables:
   documents_input_volume_path:
     description: "Full path to input volume"
     default: "/Volumes/${var.catalog}/${var.lakercm_schema}/${var.documents_input_volume_name}/"
+
+  ehr_input_volume_name:
+    description: "Landing volume for the synthetic EHR's FHIR R4 NDJSON (fhir/<batch_id>/<ResourceType>.ndjson). Its own volume, not a folder of documents_input: load_chunks' bronze-drop check lists documents_input and would report every .ndjson as a dropped document."
+    default: "ehr_input"
+
+  ehr_input_volume_path:
+    description: "Full path to the EHR landing volume"
+    default: "/Volumes/${var.catalog}/${var.lakercm_schema}/${var.ehr_input_volume_name}/"
 
   documents_output_volume_name:
     description: "Output volume name for processed documents"
@@ -408,19 +464,34 @@ variables:
     description: "The ORIGINAL co-mingled experiment, kept declared-but-inert (never renamed/deleted — its delete API is broken). A dedicated var so repurposing mlflow_experiment_path can't rename this resource."
     default: "/Shared/lakercm/agent"
 
-  mlflow_experiment_path:
-    description: "PRODUCTION MLflow experiment — live agent traces + the scheduled scorer monitor. (The old co-mingled experiment is mlflow_legacy_experiment_path, left declared-but-inert in the mlflow bundle.)"
+  # The two experiments that held traces before Unity Catalog storage,
+  # retired and frozen on their own vars, so moving the active paths below can
+  # never rename them. Never change these defaults.
+  mlflow_legacy_traces_experiment_path:
+    description: "The old live-traces experiment (unlinked), kept declared-but-inert. Frozen: never renamed or deleted."
     default: "/Shared/lakercm/agent-traces"
 
-  mlflow_eval_experiment_path:
-    description: "EVAL/OPTIMIZATION MLflow experiment — GEPA + holdout-eval + promote-gate rollouts. Kept separate from production so eval noise never floods the prod monitor."
+  mlflow_legacy_eval_experiment_path:
+    description: "The old eval experiment (unlinked), kept declared-but-inert. Frozen: never renamed or deleted."
     default: "/Shared/lakercm/agent-eval"
 
-  # UC trace-storage binding for the two experiments (consumed by the
-  # jobs/bind_experiment_uc.py provisioning notebook). One OTel table set can
-  # hold many experiments (rows carry experiment_id); prod REUSES the existing
-  # agent_traces_otel_* tables (dashboards/alerts unchanged) while eval gets
-  # fresh, isolated agent_eval_otel_* tables.
+  mlflow_experiment_path:
+    description: "LIVE-TRACES MLflow experiment, linked to Unity Catalog (<prefix>_otel_* tables, prefix prod_table_prefix) — the agent's traces + the scheduled scorer monitor. A preview slot's is /Shared/lakercm/slot-traces_pvN (its target sets this to /Shared/lakercm/slot-traces), from bundles/slots/mlflow."
+    default: "/Shared/lakercm/traces"
+
+  mlflow_eval_experiment_path:
+    description: "EVAL/OPTIMIZATION MLflow experiment, linked to Unity Catalog (prefix eval_table_prefix) — GEPA + holdout-eval + promote-gate rollouts. Kept separate from live traces so eval noise never reaches the monitor or the alerts."
+    default: "/Shared/lakercm/eval"
+
+  mlflow_traces_experiment_id:
+    description: "ID of the live-traces experiment, set by the deploy once the experiment exists (deploy_all's traces_experiment_id step; factory_preview for a slot). It feeds the agent's MLFLOW_EXPERIMENT_ID and its experiment app resource (CAN_EDIT). PENDING only until then: a deploy refuses to deploy the apps with it."
+    default: "PENDING"
+
+  # UC trace storage of the two linked experiments (the mlflow bundle's
+  # trace_location, create-only). The trace alerts, the dashboard and GEPA
+  # read <prefix>_otel_* / <prefix>_trace_metadata in this catalog and schema.
+  # A preview slot overrides prod_table_prefix with pvN_agent_traces (its own
+  # tables in dev's schema; bundles/apps/databricks.yml).
   trace_uc_catalog:
     description: "UC catalog holding the OTel trace tables"
     default: "${var.catalog}"
@@ -430,7 +501,7 @@ variables:
   # table_prefix names the OTel tables `<prefix>_otel_spans` / `_otel_logs` /
   # `_otel_annotations` (mlflow UnityCatalog trace location).
   prod_table_prefix:
-    description: "OTel table prefix for production (reuses the existing agent_traces_otel_* tables)"
+    description: "Trace table prefix of the live-traces experiment: agent_traces on dev, staging and prod (the tables the alerts read); pvN_agent_traces on a preview slot"
     default: "agent_traces"
   eval_table_prefix:
     description: "OTel table prefix for eval (fresh, isolated agent_eval_otel_* tables)"
@@ -471,6 +542,12 @@ variables:
     default: "20"
   alert_citation_min_samples:
     description: "Min policy-retrieval turns in the 24h window before the citation fail-rate is evaluated"
+    default: "5"
+  alert_scorer_health_error_rate:
+    description: "Scorer health: the share of one scorer's valued + errored verdicts in 24h that are errors (value NULL, error set) at which it breaches"
+    default: "0.5"
+  alert_scorer_health_min_errors:
+    description: "Scorer health: min errors by one scorer in 24h before its error share is evaluated, so 1 error out of 1 verdict can't fire"
     default: "5"
   alert_pipeline_stale_minutes:
     description: "Minutes since the last COMPLETED pipeline update before a pipeline is considered stalled"

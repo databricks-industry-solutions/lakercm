@@ -26,10 +26,10 @@ alembic==1.19.2
 SQLAlchemy==2.0.52
 
 # OpenTelemetry (Databricks Apps telemetry)
-opentelemetry-distro==0.64b0
-opentelemetry-exporter-otlp-proto-grpc==1.43.0
-opentelemetry-instrumentation-fastapi==0.64b0
-opentelemetry-instrumentation-psycopg==0.64b0
+opentelemetry-distro==0.66b2
+opentelemetry-exporter-otlp-proto-grpc==1.45.2
+opentelemetry-instrumentation-fastapi==0.66b2
+opentelemetry-instrumentation-psycopg==0.66b2
 
 # HTTP client
 httpx==0.28.1
@@ -39,3 +39,6 @@ python-dateutil==2.9.0.post0
 pytz==2026.3.post1
 cachetools==7.1.8
 psutil==7.2.2
+
+# Usage tracking (services/usage_tracking.py)
+dbdemos-tracker==0.1.12

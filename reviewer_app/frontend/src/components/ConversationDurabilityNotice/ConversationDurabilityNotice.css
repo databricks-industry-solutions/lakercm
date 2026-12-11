@@ -1,0 +1,63 @@
+/* Conversation-durability notice, shown at the top of both chat surfaces.
+   Palette tokens only (design-system.css), matching StatusSyncNotice. */
+
+/* The live region itself. Always mounted and never hidden: a region that is
+   display:none when its text arrives can be missed by screen readers. Empty, it
+   has no height, so it takes no space. */
+.conversation-durability {
+  flex: 0 0 auto;
+}
+
+.conversation-durability__notice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--warning-border);
+  border-left: 4px solid var(--warning-500);
+  border-radius: var(--radius-lg);
+  background: var(--warning-bg);
+}
+
+.conversation-durability__icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-full);
+  background: var(--warning-600);
+  color: white;
+  font-size: var(--text-sm);
+  font-weight: var(--font-bold);
+}
+
+/* Wraps in the narrow in-document pane. */
+.conversation-durability__text {
+  margin: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  line-height: 22px;
+  color: var(--text-primary);
+}
+
+/* Full-screen chat: above the message list, in the same 768px column as the
+   messages and the composer. */
+.conversation-durability--chat {
+  padding: 0 1.5rem;
+}
+
+.conversation-durability--chat .conversation-durability__notice {
+  max-width: 768px;
+  margin: var(--space-3) auto 0;
+}
+
+/* In-document pane: under the header. */
+.conversation-durability--pane .conversation-durability__notice {
+  margin: var(--space-3) var(--space-3) 0;
+  padding: var(--space-2) var(--space-3);
+}

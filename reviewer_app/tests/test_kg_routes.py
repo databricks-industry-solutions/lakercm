@@ -10,8 +10,8 @@ document_name from the volume path, which the upload prefixed
 panel would render an empty graph for every document and look like a data
 problem. The bridge is basename(file_path).
 
-The second is that this feature cannot ship dark. #88 put the KG tool in the
-agent with both env vars unset: it was never registered and nothing said so. So
+The second is that this feature cannot ship dark. With both env vars unset, the
+KG tool in the agent was never registered and nothing said so. So
 /api/kg/status reports why it is unavailable, and an unavailable graph is a
 stated condition rather than an empty panel.
 """
@@ -82,6 +82,20 @@ def _install_stubs() -> None:
     svc.warehouse = wh
     sys.modules["services"] = svc
     sys.modules["services.warehouse"] = wh
+
+    # The route runs each read through offload.run_warehouse, and its
+    # Lakebase calls through offload.run_db. Inline here;
+    # tests/test_event_loop_offload.py tests the real pools.
+    off = types.ModuleType("services.offload")
+
+    async def _inline(fn, *a, **k):
+        return fn(*a, **k)
+
+    off.run_warehouse = _inline
+    off.run_db = _inline
+    off.Busy = type("Busy", (Exception,), {})
+    svc.offload = off
+    sys.modules["services.offload"] = off
 
 
 from tests._isolation import IsolatedModules  # noqa: E402
@@ -182,7 +196,7 @@ class TestTheJoinKey(unittest.TestCase):
 
     def test_predicates_are_split_on_both_separators(self):
         # This store mixes them: predicates use '/', rdf:type objects use '#'.
-        # Splitting on '/' alone matched nothing -- the bug #88 fixed agent-side.
+        # Splitting on '/' alone matched nothing.
         _run(
             kg.document_neighbourhood(
                 request=object(),
@@ -262,7 +276,7 @@ class TestUnavailableIsStatedNotInferred(unittest.TestCase):
 
     def test_missing_schema_reports_why(self):
         # The half-state: the flag is on but the schema never reached the pod, so
-        # the view cannot be qualified. Exactly #88's failure shape.
+        # the view cannot be qualified.
         _CFG.kg_schema = ""
         status = _run(kg.kg_status())
         self.assertIs(status["available"], False)
@@ -330,6 +344,34 @@ class TestTheResultShape(unittest.TestCase):
         self.assertIs(out["available"], True)
         self.assertEqual(out["edges"], [])
         self.assertIn("error", out)
+
+    def test_the_client_never_sees_the_exception_text(self):
+        # CodeQL py/stack-trace-exposure: the exception goes to the
+        # server log; the response carries a fixed message.
+        def boom(*_a, **_k):
+            raise RuntimeError("SQLSTATE 42P01 internal_schema.triplestore at host-9")
+
+        kg.warehouse_rows = boom
+        with self.assertLogs(kg.logger, level="WARNING") as logs:
+            out = _run(
+                kg.document_neighbourhood(
+                    request=object(),
+                    document_id="d1",
+                    db=FakeDB(DOC),
+                    workspace_client=object(),
+                )
+            )
+        self.assertEqual(out["error"], kg.KG_NEIGHBOURHOOD_ERROR)
+        body = repr(out)
+        for leaked in (
+            "SQLSTATE",
+            "internal_schema",
+            "host-9",
+            "RuntimeError",
+            "Traceback",
+        ):
+            self.assertNotIn(leaked, body)
+        self.assertIn("SQLSTATE 42P01", "\n".join(logs.output))
 
 
 class TestLinkedDocuments(unittest.TestCase):

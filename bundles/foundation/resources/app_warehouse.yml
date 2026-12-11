@@ -1,7 +1,7 @@
 # =============================================================================
 # Standard SQL Warehouse: alerts, dashboard, Genie, MLflow, provisioning SQL
 # =============================================================================
-# The writable warehouse. It runs everything the read-only Reyden warehouse
+# The writable warehouse. It runs everything the read-only RT warehouse
 # (rt_warehouse.yml) cannot or should not:
 #   - every deploy-time SQL step: catalog grants, the semantic / analytics and
 #     governance layers, the reference-data seed (scripts/_warehouse_sql.py).
@@ -12,9 +12,9 @@
 #     runs DDL and writes on the warehouse it is given;
 #   - the DBSQL alerts and the observability dashboard (bundles/observability).
 #     The alerts' 5-minute schedules keep this warehouse warm either way, so
-#     running them here lets the Reyden warehouse auto-stop when idle.
+#     running them here lets the RT warehouse auto-stop when idle.
 # The reviewer app's analytics and the agent's analytics tools read through
-# the Reyden warehouse instead.
+# the RT warehouse instead.
 #
 # Why dedicated, not the workspace Serverless Starter:
 #   The reviewer SP needs CAN_USE on a warehouse the bundle controls so

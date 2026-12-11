@@ -25,7 +25,7 @@ from config import settings
 from dependencies import get_lakercm_db, get_workspace_client
 from services.admin_auth import require_admin
 from services.lakehouse_db import LakeRCMDatabase
-from services import admin_queries
+from services import admin_queries, offload
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,20 @@ router = APIRouter()
 
 # Captured at import time — used by /api/admin/runtime to compute uptime.
 _PROCESS_START_TS = time.time()
+
+# The detail a failed health check returns. Fixed text: the exception goes to
+# the server log only, even on these admin-only routes.
+CHECK_FAILED_DETAIL = "check failed; see the app logs"
+# The lakebase_postgres detail when SHOW statement_timeout fails.
+STATEMENT_TIMEOUT_UNREAD_DETAIL = "statement_timeout unread; see the app logs"
+
+# The 502 details of the routes below. The route's own wording only: the
+# exception (an SDK, network or Postgres error, which can name a host, a role
+# or a SQL statement) goes to the server log with its traceback, never to the
+# response body.
+ENDPOINT_LOOKUP_FAILED_DETAIL = "Lakebase endpoint lookup failed; see the app logs"
+METRICS_FAILED_DETAIL = "Postgres metrics failed; see the app logs"
+EVENTS_FAILED_DETAIL = "Events query failed; see the app logs"
 
 
 @router.get("/lakebase/instance")
@@ -47,21 +61,29 @@ async def get_lakebase_instance(
     the GET /api/2.0/postgres/endpoints/{name} response populates `status`
     but leaves `spec` null. (Earlier code read these from `spec`, which is
     why "Type" rendered as "—".)
+
+    Each call runs off the event loop: the endpoint read on offload's SDK
+    pool (the boot client, the app's service principal, as before), then the
+    version on its DB pool.
     """
     try:
-        endpoint = workspace.postgres.get_endpoint(settings.endpoint_name)
-    except Exception as e:
-        logger.error("get_endpoint failed for %s: %s", settings.endpoint_name, e)
-        raise HTTPException(
-            status_code=502, detail=f"Lakebase endpoint lookup failed: {e}"
+        endpoint = await offload.run_sdk(
+            workspace.postgres.get_endpoint, settings.endpoint_name
         )
+    except offload.Busy:
+        # The SDK pool is full: its 503 + Retry-After, not a failed lookup.
+        raise
+    except Exception:
+        logger.exception("get_endpoint failed for %s", settings.endpoint_name)
+        raise HTTPException(status_code=502, detail=ENDPOINT_LOOKUP_FAILED_DETAIL)
 
     status = endpoint.status
 
-    # pg_version is best-effort — runs against the same Postgres pool.
+    # pg_version is best-effort — runs against the same Postgres pool. A full
+    # DB pool (offload.Busy) leaves it out too.
     pg_version = None
     try:
-        pg_version = admin_queries.get_pg_version(db)
+        pg_version = await offload.run_db(admin_queries.get_pg_version, db)
     except Exception as e:
         logger.debug("pg_version probe failed: %s", e)
 
@@ -115,7 +137,14 @@ async def get_lakebase_metrics(
 
     WAL / bgwriter / lock-summary are best-effort — included if the SP has
     pg_monitor or equivalent, omitted otherwise.
+
+    Every query runs in one hop on offload's DB pool, off the event loop
+    .
     """
+    return await offload.run_db(_lakebase_metrics, db)
+
+
+def _lakebase_metrics(db: LakeRCMDatabase) -> Dict[str, Any]:
     try:
         stat_db_rows = db._execute_query("""
             SELECT
@@ -147,9 +176,9 @@ async def get_lakebase_metrics(
             WHERE datname = current_database()
             """)
         max_conn_rows = db._execute_query("SHOW max_connections")
-    except Exception as e:
-        logger.error("metrics query failed: %s", e, exc_info=True)
-        raise HTTPException(status_code=502, detail=f"Postgres metrics failed: {e}")
+    except Exception:
+        logger.exception("metrics query failed")
+        raise HTTPException(status_code=502, detail=METRICS_FAILED_DETAIL)
 
     s = dict(stat_db_rows[0]) if stat_db_rows else {}
     a = dict(activity_rows[0]) if activity_rows else {}
@@ -249,8 +278,11 @@ async def get_lakebase_sessions(
     """Sessions from pg_stat_activity. Defaults to operationally-interesting
     sessions only — idle pool connections are filtered out (idle pool
     connections report a stale `query_start` that misleadingly looks like
-    'running for X minutes')."""
-    return admin_queries.get_sessions(db, interesting=interesting)
+    'running for X minutes').
+
+    This route and the four below run their queries on offload's DB pool,
+    off the event loop."""
+    return await offload.run_db(admin_queries.get_sessions, db, interesting=interesting)
 
 
 @router.get("/lakebase/slow_queries")
@@ -262,7 +294,7 @@ async def get_lakebase_slow_queries(
 
     Returns {available: false} if the extension isn't enabled.
     """
-    return admin_queries.get_slow_queries(db)
+    return await offload.run_db(admin_queries.get_slow_queries, db)
 
 
 @router.get("/lakebase/top_tables")
@@ -271,7 +303,7 @@ async def get_lakebase_top_tables(
     db: LakeRCMDatabase = Depends(get_lakercm_db),
 ) -> Dict[str, Any]:
     """Top 10 user tables by total relation size, with vacuum hygiene."""
-    return admin_queries.get_top_tables(db)
+    return await offload.run_db(admin_queries.get_top_tables, db)
 
 
 @router.get("/lakebase/replication")
@@ -280,7 +312,7 @@ async def get_lakebase_replication(
     db: LakeRCMDatabase = Depends(get_lakercm_db),
 ) -> Dict[str, Any]:
     """Replication state from pg_stat_replication. Empty list = no replicas."""
-    return admin_queries.get_replication(db)
+    return await offload.run_db(admin_queries.get_replication, db)
 
 
 @router.get("/lakebase/indexes")
@@ -290,7 +322,7 @@ async def get_lakebase_indexes(
 ) -> Dict[str, Any]:
     """Top user indexes by size with usage stats. `idx_scan == 0` flags
     unused indexes (dead weight on the write path)."""
-    return admin_queries.get_index_stats(db)
+    return await offload.run_db(admin_queries.get_index_stats, db)
 
 
 @router.get("/lakebase/events")
@@ -301,7 +333,13 @@ async def get_lakebase_events(
 ) -> Dict[str, Any]:
     """Recent Lakebase endpoint state transitions captured by the
     background lakebase_monitor task. Window is 1-720 hours (default 24).
+
+    Off the event loop, on offload's DB pool.
     """
+    return await offload.run_db(_lakebase_events, db, hours)
+
+
+def _lakebase_events(db: LakeRCMDatabase, hours: int) -> Dict[str, Any]:
     try:
         rows = db._execute_query(
             """
@@ -314,9 +352,9 @@ async def get_lakebase_events(
             """,
             (str(hours), settings.endpoint_name),
         )
-    except Exception as e:
-        logger.error("events query failed: %s", e, exc_info=True)
-        raise HTTPException(status_code=502, detail=f"Events query failed: {e}")
+    except Exception:
+        logger.exception("events query failed (hours=%s)", hours)
+        raise HTTPException(status_code=502, detail=EVENTS_FAILED_DETAIL)
 
     events: List[Dict[str, Any]] = []
     for r in rows:
@@ -368,7 +406,8 @@ async def get_runtime(
         cpu_pct = None
 
     monitor_status = _monitor_status()
-    alembic_head = _alembic_head()
+    # Off the event loop, on offload's DB pool.
+    alembic_head = await offload.run_db(_alembic_head)
 
     return {
         "uptime_seconds": time.time() - _PROCESS_START_TS,
@@ -389,29 +428,55 @@ async def get_admin_health(
     db: LakeRCMDatabase = Depends(get_lakercm_db),
 ) -> Dict[str, Any]:
     """Per-component health: workspace API, Lakebase Postgres, app process,
-    background monitor, and alembic head."""
+    background monitor, and alembic head.
+
+    Off the event loop: current_user.me() on offload's SDK pool
+    (the boot client, the app's service principal, as before), the Lakebase
+    checks and the alembic head on its DB pool, each in one hop. Each
+    latency is the call's own time, measured on its thread. A full pool
+    (offload.Busy) is a 503 + Retry-After, as on /health: it says nothing
+    about the component.
+    """
     components: List[Dict[str, Any]] = []
 
-    t0 = time.monotonic()
-    try:
-        workspace.current_user.me()
-        components.append(_ok_component("workspace_api", t0))
-    except Exception as e:
-        components.append(_fail_component("workspace_api", t0, e))
+    # Each runs on its pool's thread while this handler awaits it, so
+    # `components` has one writer at a time.
+    def check_workspace() -> None:
+        t0 = time.monotonic()
+        try:
+            workspace.current_user.me()
+            components.append(_ok_component("workspace_api", t0))
+        except Exception as e:
+            components.append(_fail_component("workspace_api", t0, e))
 
-    t0 = time.monotonic()
-    try:
-        ok = db.health_check()
-        components.append(
-            {
-                "name": "lakebase_postgres",
-                "ok": ok,
-                "latency_ms": round((time.monotonic() - t0) * 1000, 1),
-                "detail": None if ok else "health_check returned False",
-            }
-        )
-    except Exception as e:
-        components.append(_fail_component("lakebase_postgres", t0, e))
+    def check_lakebase() -> None:
+        t0 = time.monotonic()
+        try:
+            ok = db.health_check()
+            latency_ms = round((time.monotonic() - t0) * 1000, 1)
+            detail = "health_check returned False"
+            if ok:
+                # The pooled connections' session statement_timeout, the bound
+                # the pool's configure sets. It doesn't change
+                # `ok`.
+                try:
+                    detail = f"statement_timeout={db.session_statement_timeout()}"
+                except Exception:
+                    logger.warning("Reading statement_timeout failed", exc_info=True)
+                    detail = STATEMENT_TIMEOUT_UNREAD_DETAIL
+            components.append(
+                {
+                    "name": "lakebase_postgres",
+                    "ok": ok,
+                    "latency_ms": latency_ms,
+                    "detail": detail,
+                }
+            )
+        except Exception as e:
+            components.append(_fail_component("lakebase_postgres", t0, e))
+
+    await offload.run_sdk(check_workspace)
+    await offload.run_db(check_lakebase)
 
     monitor = _monitor_status()
     components.append(
@@ -423,7 +488,7 @@ async def get_admin_health(
         }
     )
 
-    alembic = _alembic_head()
+    alembic = await offload.run_db(_alembic_head)
     components.append(
         {
             "name": "alembic_head",
@@ -472,11 +537,14 @@ def _ok_component(name: str, t0: float) -> Dict[str, Any]:
 
 
 def _fail_component(name: str, t0: float, e: Exception) -> Dict[str, Any]:
+    # The exception stays in the server log; the response carries a fixed
+    # message, never the exception text (CodeQL py/stack-trace-exposure).
+    logger.warning("Admin health check %s failed: %s: %s", name, type(e).__name__, e)
     return {
         "name": name,
         "ok": False,
         "latency_ms": round((time.monotonic() - t0) * 1000, 1),
-        "detail": str(e)[:200],
+        "detail": CHECK_FAILED_DETAIL,
     }
 
 
@@ -508,7 +576,8 @@ def _alembic_head() -> Dict[str, Any]:
         rev = rows[0]["version_num"] if rows else None
         return {"revision": rev}
     except Exception as e:
-        return {"revision": None, "error": str(e)[:200]}
+        logger.warning("Reading the alembic head failed: %s: %s", type(e).__name__, e)
+        return {"revision": None, "error": CHECK_FAILED_DETAIL}
 
 
 def _duration_to_seconds(value: Any) -> Optional[float]:

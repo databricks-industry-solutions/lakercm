@@ -1,4 +1,4 @@
-"""Unit tests for the Reyden analytics tier in agent/tools.py.
+"""Unit tests for the RT analytics tier in agent/tools.py.
 
 Run from agent_app/ as the working directory:
   python3 -m unittest tests.test_dbsql_mcp_tool
@@ -14,8 +14,10 @@ workspace client are fakes, and nothing reaches a warehouse.
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import os
+import re
 import sys
 import types
 import unittest
@@ -142,7 +144,7 @@ class _TierTest(unittest.TestCase):
                 "_get_workspace_client",
                 return_value=types.SimpleNamespace(config=_FakeConfig()),
             ),
-            mock.patch.object(tools, "_REYDEN_POLL_SECONDS", 0.0),
+            mock.patch.object(tools, "_RT_POLL_SECONDS", 0.0),
             # _span imports the real mlflow; imported here under the
             # databricks.sdk stub, it would stay bound to it for later modules.
             mock.patch.object(tools, "_span", lambda name: contextlib.nullcontext()),
@@ -244,29 +246,134 @@ class ReadOnlyGuardTests(unittest.TestCase):
                 with self.assertRaises(tools.ReadOnlyViolation):
                     self.q(f"SELECT {fn}'x') FROM fact_review")
 
+    def test_a_quote_inside_a_backtick_identifier_opens_no_literal(self):
+        # A backtick identifier is code. Read as the start of a string, its
+        # quote would hide everything up to the next quote from every check.
+        for sql in (
+            "SELECT `'` AS c, 1 AS n FROM review_metrics UNION ALL SELECT 'a', 2 "
+            "FROM sch.gold_claim_codes WHERE `y` = 'z'",
+            "SELECT `'` AS c, * FROM read_files('/Volumes/cat/sch/v') WHERE `y` = 'z'",
+            "SELECT `'` AS c, http_request('x') WHERE `y` = 'z'",
+            "SELECT `'` AS c FROM main.other.gold_claim_codes WHERE `y` = 'z'",
+            "SELECT `a''b` FROM fact_review; DROP TABLE fact_review",
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(tools.ReadOnlyViolation):
+                    self.q(sql)
+
+    def test_a_raw_string_ends_at_its_own_quote(self):
+        # r'\' is a whole literal: a raw string has no escapes. Reading its
+        # backslash as one would let the literal run on over the FROM below.
+        for sql in (
+            r"SELECT r'\' AS x, 1 FROM gold_claim_codes WHERE a = 'b'",
+            r'SELECT R"\" AS x, 1 FROM gold_claim_codes WHERE a = "b"',
+            r"SELECT r'\', http_request('x') FROM fact_review WHERE a = 'b'",
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(tools.ReadOnlyViolation):
+                    self.q(sql)
+
+    def test_backtick_identifiers_still_read_and_qualify(self):
+        out = self.q("SELECT `verdict`, `doc id` FROM `fact_review` WHERE x = 'a'")
+        self.assertIn("FROM `cat`.`sch`.`fact_review`", out)
+        self.assertIn("`doc id`", out)
+        out = self.q(r"SELECT r'\d+' AS pattern FROM fact_review")
+        self.assertIn(r"r'\d+'", out)
+        self.assertIn("FROM `cat`.`sch`.`fact_review`", out)
+
+
+class QueueBreakdownTests(unittest.TestCase):
+    """The whole-queue pending breakdown is a governed TVF the agent calls
+    as `FROM pending_queue_breakdown()` (the real parser, not just the
+    docstring)."""
+
+    def q(self, sql):
+        return tools._qualify_read_only(sql)
+
+    def test_the_bare_call_is_qualified_and_keeps_its_parentheses(self):
+        out = self.q("SELECT * FROM pending_queue_breakdown()")
+        self.assertEqual(out, "SELECT * FROM `cat`.`sch`.`pending_queue_breakdown`()")
+
+    def test_qualified_and_joined_calls_pass(self):
+        for sql in (
+            "SELECT * FROM sch.pending_queue_breakdown()",
+            "SELECT * FROM cat.sch.pending_queue_breakdown()",
+            "SELECT * FROM `cat`.`sch`.`pending_queue_breakdown`()",
+            "SELECT q.pending_documents, m.pending_backlog_count FROM "
+            "pending_queue_breakdown() q JOIN (SELECT MEASURE(pending_backlog_count) "
+            "AS pending_backlog_count FROM document_ops_metrics) m ON TRUE",
+        ):
+            with self.subTest(sql=sql):
+                self.assertIn("`cat`.`sch`.`pending_queue_breakdown`()", self.q(sql))
+
+    def test_an_unlisted_function_is_still_refused(self):
+        for sql in (
+            "SELECT * FROM other_fn()",
+            "SELECT * FROM pending_review_backlog()",
+            "SELECT * FROM cat.other.pending_queue_breakdown()",
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaises(tools.ReadOnlyViolation):
+                    self.q(sql)
+
+    def test_the_allowlisted_name_is_the_function_the_deploy_creates(self):
+        # Read from scripts/create_semantic_layer.py's AST (as tests/_ddl_names.py
+        # reads repo files), so a rename on either side fails here.
+        import ast
+        from pathlib import Path
+
+        path = Path(_AGENT_APP_DIR).parent / "scripts" / "create_semantic_layer.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        [node] = [
+            n
+            for n in tree.body
+            if isinstance(n, ast.AnnAssign)
+            and getattr(n.target, "id", "") == "GENIE_FUNCTIONS"
+        ]
+        created = {elt.elts[0].value for elt in node.value.elts}
+        self.assertIn("pending_queue_breakdown", created)
+        self.assertIn("pending_queue_breakdown", tools._RT_OBJECTS)
+        # It is the only function on the list: every other entry is a table or view.
+        self.assertEqual(tools._RT_OBJECTS & created, {"pending_queue_breakdown"})
+
+    def test_the_docstring_routes_the_queue_question_to_the_function(self):
+        doc = " ".join(tools.query_lakehouse.__doc__.split())
+        self.assertIn("pending_queue_breakdown()", doc)
+        self.assertIn("get_documents_by_status", doc)
+        self.assertIn("no document join key", doc)
+        self.assertIn("in words", doc)
+
+    def test_the_docstring_teaches_no_name_join(self):
+        # The fixture records the bad join this guards against:
+        # gold_claim_codes_secure matched to the document tables by name.
+        doc = " ".join(tools.query_lakehouse.__doc__.split())
+        self.assertNotRegex(doc, r"(?i)\bJOIN\s+gold_claim_codes_secure\b")
+        self.assertNotRegex(doc, r"(?i)gold_claim_codes_secure\s+\w+\s+ON\b")
+        self.assertNotRegex(doc, r"(?i)document_name\s*=\s*\w+\.document_name")
+
 
 class PinTests(_TierTest):
     def test_no_pin_fails_closed(self):
         tools.settings.dbsql_mcp_warehouse_id = ""
-        with self.assertRaises(tools.ReydenUnavailable):
-            tools._reyden_sql("SELECT 1 FROM fact_review")
+        with self.assertRaises(tools.RtWarehouseUnavailable):
+            tools._rt_sql("SELECT 1 FROM fact_review")
 
     def test_pin_to_the_standard_warehouse_fails_closed(self):
         tools.settings.dbsql_mcp_warehouse_id = "std-wh"
-        with self.assertRaises(tools.ReydenUnavailable):
-            tools._reyden_sql("SELECT 1 FROM fact_review")
+        with self.assertRaises(tools.RtWarehouseUnavailable):
+            tools._rt_sql("SELECT 1 FROM fact_review")
 
     def test_a_refused_statement_never_reaches_the_service(self):
         http = self.serve()
         with self.assertRaises(tools.ReadOnlyViolation):
-            tools._reyden_sql("DROP TABLE fact_review")
+            tools._rt_sql("DROP TABLE fact_review")
         self.assertEqual(http.bodies, [])
 
 
 class TransportTests(_TierTest):
     def test_every_call_is_pinned_and_qualified(self):
         http = self.serve(_content(columns=["n"], rows=[["3"]]))
-        rows, truncated = tools._reyden_sql("SELECT COUNT(*) AS n FROM fact_review")
+        rows, truncated = tools._rt_sql("SELECT COUNT(*) AS n FROM fact_review")
         self.assertEqual(rows, [{"n": "3"}])
         self.assertFalse(truncated)
         sent = http.bodies[0]
@@ -282,7 +389,7 @@ class TransportTests(_TierTest):
 
     def test_sse_bodies_are_parsed(self):
         self.serve(_content(columns=["n"], rows=[["7"]]), sse=True)
-        rows, _ = tools._reyden_sql("SELECT COUNT(*) AS n FROM fact_review")
+        rows, _ = tools._rt_sql("SELECT COUNT(*) AS n FROM fact_review")
         self.assertEqual(rows, [{"n": "7"}])
 
     def test_a_running_statement_is_polled(self):
@@ -290,7 +397,7 @@ class TransportTests(_TierTest):
             _content(state="RUNNING", statement_id="s-9"),
             _content(columns=["n"], rows=[["1"]], statement_id="s-9"),
         )
-        rows, _ = tools._reyden_sql("SELECT 1 AS n FROM fact_review")
+        rows, _ = tools._rt_sql("SELECT 1 AS n FROM fact_review")
         self.assertEqual(rows, [{"n": "1"}])
         poll = http.bodies[1]["json"]["params"]
         self.assertEqual(poll["name"], "poll_sql_result")
@@ -300,13 +407,146 @@ class TransportTests(_TierTest):
     def test_a_failed_statement_raises(self):
         self.serve(_content(state="FAILED", error="[UNSUPPORTED_FEATURE] nope"))
         with self.assertRaises(RuntimeError):
-            tools._reyden_sql("SELECT 1 FROM fact_review")
+            tools._rt_sql("SELECT 1 FROM fact_review")
 
     def test_rows_are_capped(self):
         self.serve(_content(columns=["i"], rows=[[str(i)] for i in range(250)]))
-        rows, truncated = tools._reyden_sql("SELECT i FROM fact_review")
-        self.assertEqual(len(rows), tools._REYDEN_MAX_ROWS)
+        rows, truncated = tools._rt_sql("SELECT i FROM fact_review")
+        self.assertEqual(len(rows), tools._RT_MAX_ROWS)
         self.assertTrue(truncated)
+
+
+def _live(name):
+    """A live structuredContent shape (fixtures/n29_rt_result_shapes.json)."""
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "fixtures",
+        "n29_rt_result_shapes.json",
+    )
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)[name]
+
+
+# The fixed text the model gets for an unreadable result (tools._RT_UNREADABLE).
+_UNREADABLE = "the analytics result had no rows this tool can read"
+
+
+class ResultRowsGuardTests(_TierTest):
+    """A missing rows field can't read as an empty answer."""
+
+    def _unreadable(self, content):
+        """Each caller's view of one unreadable result, and the warning it logs."""
+        statement = "SELECT COUNT(*) AS n FROM fact_review"
+        self.serve(content)
+        with self.assertLogs(tools.logger, "WARNING") as logs:
+            # RuntimeError, so dev's code fails here on behavior (0 rows, no
+            # raise) rather than on the new class's name.
+            with self.assertRaises(RuntimeError) as raised:
+                tools._rt_sql(statement)
+        self.assertIsInstance(raised.exception, tools.RtResultUnreadable)
+        self.serve(content)
+        return str(raised.exception), tools.query_lakehouse(statement), logs.output
+
+    def test_the_fixed_text_is_the_tiers(self):
+        self.assertEqual(tools._RT_UNREADABLE, _UNREADABLE)
+
+    def test_live_rows_read_as_strings(self):
+        self.serve(_live("rows"))
+        rows, truncated = tools._rt_sql("SELECT COUNT(*) AS n FROM dim_document")
+        self.assertEqual(
+            rows,
+            [
+                {
+                    "n": "3972",
+                    "nothing": None,
+                    "dec": "1.50",
+                    "ratio": "0.25",
+                    "flag": "true",
+                    "d": "2026-12-09",
+                    "ts": "2026-12-09T01:02:03.000Z",
+                    "s": "x",
+                }
+            ],
+        )
+        self.assertFalse(truncated)
+
+    def test_live_zero_rows_are_empty(self):
+        content = _live("zero_rows")
+        self.assertEqual(content["result"], {})  # no data field at all, live
+        self.serve(content)
+        rows, truncated = tools._rt_sql("SELECT 1 AS n FROM dim_document WHERE FALSE")
+        self.assertEqual((rows, truncated), ([], False))
+        self.serve(_live("zero_rows"))
+        out = json.loads(
+            tools.query_lakehouse("SELECT 1 AS n FROM dim_document WHERE FALSE")
+        )
+        self.assertEqual(out["rows"], [])
+
+    def test_no_data_and_no_count_is_an_error(self):
+        content = _live("zero_rows")
+        del content["manifest"]["total_row_count"]
+        error, answer, _ = self._unreadable(content)
+        self.assertEqual(error, _UNREADABLE)
+        self.assertEqual(answer, f"Query failed: {_UNREADABLE}")
+
+    def test_no_data_with_a_count_above_zero_is_an_error(self):
+        for count in (1, 3972):
+            with self.subTest(count=count):
+                content = _live("zero_rows")
+                content["manifest"]["total_row_count"] = count
+                error, answer, _ = self._unreadable(content)
+                self.assertEqual(error, _UNREADABLE)
+                self.assertEqual(answer, f"Query failed: {_UNREADABLE}")
+
+    def test_typed_rows_alone_are_an_error_not_converted(self):
+        content = _live("rows")
+        content["result"]["data_typed_array"] = content["result"].pop("data_array")
+        error, answer, _ = self._unreadable(content)
+        self.assertEqual(error, _UNREADABLE)
+        self.assertEqual(answer, f"Query failed: {_UNREADABLE}")
+        # Even a zero count doesn't make typed-only rows an empty answer.
+        content["manifest"]["total_row_count"] = 0
+        error, _, _ = self._unreadable(content)
+        self.assertEqual(error, _UNREADABLE)
+
+    def test_the_text_and_log_carry_no_response_values(self):
+        content = _live("rows")
+        content["result"]["data_typed_array"] = content["result"].pop("data_array")
+        error, answer, logs = self._unreadable(content)
+        [line] = logs
+        self.assertIn("state=SUCCEEDED", line)
+        self.assertIn("data_typed_array", line)  # a key, named
+        for value in ("3972", "1.50", "2026-12-09", content["statement_id"]):
+            with self.subTest(value=value):
+                self.assertNotIn(value, error)
+                self.assertNotIn(value, answer)
+                self.assertNotIn(value, line)
+
+    def test_a_fixed_tool_falls_back_to_lakebase(self):
+        class FakeDB:
+            def execute_query(self, query, params=None):
+                return [
+                    {
+                        "total": 5,
+                        "avg_seconds": 1.0,
+                        "min_seconds": 1.0,
+                        "max_seconds": 1.0,
+                        "median_seconds": 1.0,
+                    }
+                ]
+
+        _DB_HOLDER["db"] = FakeDB()
+        content = _live("zero_rows")
+        content["manifest"]["total_row_count"] = 1
+        self.serve(content)
+        out = json.loads(tools.get_pipeline_latency_stats(24))
+        self.assertEqual(out["count"], 5)
+        self.assertEqual(out["source"], "Lakebase (live)")
+
+    def test_the_callers_stay_on_execute_sql(self):
+        http = self.serve(_live("zero_rows"))
+        tools._rt_sql("SELECT 1 AS n FROM dim_document WHERE FALSE")
+        self.assertEqual(http.bodies[0]["json"]["params"]["name"], "execute_sql")
 
 
 class ReviewStatisticsTests(_TierTest):
@@ -353,7 +593,8 @@ class ReviewStatisticsTests(_TierTest):
         )
         tools.get_review_statistics("o'brien@example.com")
         query = http.bodies[0]["json"]["params"]["arguments"]["query"]
-        self.assertIn("reviewer_email = 'o''brien@example.com'", query)
+        # Not 'o''brien@example.com': the engine reads that as obrien@example.com.
+        self.assertIn("reviewer_email = 'o\\'brien@example.com'", query)
 
     def test_falls_back_to_lakebase_without_a_pin(self):
         tools.settings.dbsql_mcp_warehouse_id = ""
@@ -369,6 +610,101 @@ class ReviewStatisticsTests(_TierTest):
         out = json.loads(tools.get_review_statistics())
         self.assertEqual(out["total_reviews"], 3)
         self.assertEqual(out["source"], "Lakebase (live)")
+
+
+# Values _sql_string must carry through unchanged.
+_LITERAL_VALUES = [
+    "o'brien@example.com",
+    "ends in \\",  # a trailing backslash
+    "a\\'b",  # a quote right after a backslash
+    "a\\b",
+    "'",
+    "''",
+    "it's \\n, not a newline",
+    "x' OR 1=1 -- ; DROP TABLE fact_review",
+    "plain",
+    "",
+]
+
+
+class SqlStringTests(unittest.TestCase):
+    """_sql_string writes a literal the engine reads back as the value.
+
+    The old `''` escape filtered get_review_statistics on obrien@example.com
+    when asked for o'brien@example.com: Databricks SQL reads 'o''brien' as two
+    adjacent literals, concatenated.
+    """
+
+    def test_quotes_and_backslashes_are_backslash_escaped(self):
+        for value, literal in (
+            ("o'brien@example.com", "'o\\'brien@example.com'"),
+            ("ends in \\", "'ends in \\\\'"),
+            ("a\\'b", "'a\\\\\\'b'"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(tools._sql_string(value), literal)
+
+    def test_the_read_only_guard_sees_one_literal(self):
+        # _qualify_read_only masks literals before its checks, so its idea of
+        # where a literal ends has to match the engine's.
+        for value in _LITERAL_VALUES:
+            with self.subTest(value=value):
+                literal = tools._sql_string(value)
+                self.assertIsNotNone(tools._SQL_LITERAL.fullmatch(literal))
+                out = tools._qualify_read_only(
+                    f"SELECT 1 FROM fact_review WHERE reasoning = {literal}"
+                )
+                self.assertTrue(out.endswith(f"= {literal}"), out)
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("sqlglot") and importlib.util.find_spec("duckdb"),
+    "sqlglot / duckdb not installed",
+)
+class SqlStringReadsBackTests(_TierTest):
+    """The literals read back as written, on the engine's own rules.
+
+    No Spark parser is in the test deps, so the SQL is parsed with sqlglot's
+    databricks dialect and run on DuckDB, as in
+    scripts/tests/test_seed_reference_data.py (TestSeedLiteralsReadBack). The
+    first test pins that parse to what the dev app warehouse returned for these
+    literals on 2026-11-24 (the same table as that test's LIVE_WAREHOUSE).
+    """
+
+    LIVE_WAREHOUSE = [
+        ("'member\\'s'", "member's"),
+        ("'member''s'", "members"),  # the old escape: two literals, concatenated
+        ("'a\\b'", "a\x08"),  # a single backslash is an escape: \b is a backspace
+        ("'a\\\\b'", "a\\b"),
+        ("'x\\\\' || 'y\\''", "x\\y'"),
+    ]
+
+    @staticmethod
+    def _select(literal: str):
+        import duckdb
+        import sqlglot
+
+        duck = sqlglot.transpile(f"SELECT {literal}", read="databricks", write="duckdb")
+        return duckdb.connect().execute(duck[0]).fetchall()[0][0]
+
+    def test_the_dialect_matches_the_live_warehouse(self):
+        for literal, live_value in self.LIVE_WAREHOUSE:
+            with self.subTest(literal=literal):
+                self.assertEqual(self._select(literal), live_value)
+
+    def test_every_value_reads_back(self):
+        for value in _LITERAL_VALUES:
+            with self.subTest(value=value):
+                self.assertEqual(self._select(tools._sql_string(value)), value)
+
+    def test_the_reviewer_filter_reads_back_as_asked(self):
+        http = self.serve(
+            _content(columns=["verdict", "is_automated", "cnt", "docs", "as_of"])
+        )
+        tools.get_review_statistics("o'brien@example.com")
+        query = http.bodies[0]["json"]["params"]["arguments"]["query"]
+        sent = re.search(r"reviewer_email = ('(?:[^'\\]|\\.)*')", query).group(1)
+        self.assertEqual(self._select(sent), "o'brien@example.com")
 
 
 class PipelineLatencyTests(_TierTest):

@@ -1,16 +1,15 @@
 # =============================================================================
-# LakeRCM — Lakebase forward sync (dev only)
+# LakeRCM — Lakebase forward sync
 # =============================================================================
 # The Lakebase copy of gold_extraction_labels that the reviewer app, the agent
 # and the embedding job read. Its own bundle because it must deploy AFTER the
-# pipelines bundle has materialized the source table, and because dev is the
-# only target it manages: prod's copy was created by hand before this existed
-# and is continuous, so it is deliberately left out of bundle state (adopting it
-# would plan a replace, and `apps` depends on this bundle's success).
+# pipelines bundle has materialized the source table. It was dev-only while prod
+# ran on a hand-made copy in another project's database; LakeRCM prod has its own
+# project, so each target now gets its copy from here.
 #
 # A synced table's Postgres schema is its Unity Catalog schema, so this one lands
-# in lakercm_dev. The apps follow LAKERCM_SCHEMA, never a literal
-# (scripts/tests/test_schema_parameterization.py).
+# in the target's schema (lakercm_dev, lakercm). The apps follow LAKERCM_SCHEMA,
+# never a literal (scripts/tests/test_schema_parameterization.py).
 #
 # No external artifact files → no sync.paths override.
 # =============================================================================

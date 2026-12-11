@@ -18,7 +18,7 @@ import mlflow
 
 
 @contextmanager
-def trace_if_active(name: str, span_type: str = "RETRIEVER"):
+def trace_if_active(name: str, span_type: str = "UNKNOWN"):
     """Yield an MLflow child span only if a parent span is active.
 
     Callers can check the yielded value: when there's no active parent

@@ -19,16 +19,25 @@ resources:
         - principal: ${var.user_email}
           privileges:
             - ALL_PRIVILEGES
+        # The agent SP reads; it writes only its 4 trace tables, and those
+        # carry their own SELECT + MODIFY grants (agent_app.yml, the
+        # traces-*-modify app resources). No schema MODIFY, APPLY_TAG or
+        # WRITE_VOLUME. CREATE_FUNCTION, EXECUTE and MANAGE
+        # are the three the prompt registry docs name to view or create
+        # prompts: agent/graph.py loads agent_system_prompt@champion, read
+        # only. Since the deploy's apps agent_prompt step makes @champion exist,
+        # as the deployer, and the agent registers nothing. MANAGE stays
+        # until a probe shows a read works without it.
+        # Residual while it stays: with MANAGE the SP could GRANT itself
+        # MODIFY on this schema. scripts/tests/test_w30_reader_grants.py pins
+        # this list.
         - principal: ${var.agent_sp_client_id}
           privileges:
             - USE_SCHEMA
             - SELECT
-            - MODIFY
             - READ_VOLUME
-            - WRITE_VOLUME
             - EXECUTE
             - CREATE_FUNCTION
-            - APPLY_TAG
             - MANAGE
         - principal: ${var.reviewer_sp_client_id}
           privileges:
@@ -37,12 +46,20 @@ resources:
             - MODIFY
             - READ_VOLUME
             - WRITE_VOLUME
+        # USE_SCHEMA only. Every other account-users privilege is
+        # granted per OBJECT, by the script that creates the object:
+        # create_governance_layer.py (the PHI-safe *_secure views and the mask
+        # UDFs) and create_semantic_layer.py (the metric views and TVFs that
+        # expose no raw identifier). A schema-wide SELECT would let any user read
+        # gold_claim_codes, the trace tables and every table added later, and
+        # READ_VOLUME / WRITE_VOLUME the uploaded documents themselves. These
+        # schema grants are the authoritative set: a deploy drops any schema
+        # privilege not listed here, so a service identity that needs one must
+        # be listed above or re-granted after foundation in the same deploy
+        # (the OntoBricks SP: scripts/bootstrap_ontobricks.py).
         - principal: account users
           privileges:
             - USE_SCHEMA
-            - SELECT
-            - READ_VOLUME
-            - WRITE_VOLUME
 
   volumes:
     documents_input:
@@ -75,3 +92,18 @@ resources:
       schema_name: ${resources.schemas.lakercm_schema.name}
       volume_type: MANAGED
       comment: "Source documents already ingested into bronze; outside the Auto Loader path"
+
+    # The synthetic EHR's landing volume: FHIR R4 Bulk Data
+    # NDJSON at fhir/<batch_id>/<ResourceType>.ndjson, written by the
+    # generator job's ehr_generate task. Its own volume, because load_chunks'
+    # bronze-drop check lists documents_input and would report every .ndjson
+    # there as a dropped document. No grants: the schema's service grants
+    # above cover it, and readers get the EHR through the *_secure views only
+    # (test_w30_reader_grants pins that no volume declares grants). Files are
+    # never moved or deleted, so it needs no archive.
+    ehr_input:
+      name: ${var.ehr_input_volume_name}
+      catalog_name: ${var.catalog}
+      schema_name: ${resources.schemas.lakercm_schema.name}
+      volume_type: MANAGED
+      comment: "Synthetic EHR landing: FHIR R4 NDJSON from the synthetic generator (test data, HTEST)"

@@ -17,17 +17,19 @@ the repository until a reported violation is resolved.
 
 ## Preventive controls
 
+These run in the development repository, where every change is made and every
+release is built.
+
 - **Secret scanning.** GitHub secret scanning and push protection on the
   repository, and pre-commit's `detect-private-key` on every commit
   (`.pre-commit-config.yaml`).
-- **Dependency review.** Every direct dependency is pinned. The **Security**
-  workflow (`.github/workflows/security.yml`) audits the Python and npm
-  dependency trees against known vulnerabilities on every pull request, weekly,
-  and before every deploy, and nothing merges or deploys while it fails.
-  Dependabot proposes updates (`.github/dependabot.yml`).
-- **Code scanning.** CodeQL analyzes the Python and JavaScript on every pull
-  request.
+- **Dependency review.** Every direct dependency is pinned. A security workflow
+  audits the Python and npm dependency trees against known vulnerabilities on
+  every pull request, weekly, and before every deploy, and nothing merges or
+  deploys while it fails. Dependabot proposes updates.
+- **Code scanning.** The same workflow runs CodeQL on the Python and JavaScript
+  wherever GitHub code scanning is enabled for the repository.
 - **No credentials in the repository.** Deployment settings live in each
-  deployer's env file or in GitHub Environment variables, and CI authenticates
-  with GitHub OIDC or an Environment secret scoped to the steps that need it.
+  deployer's env file or CI variables, and CI authenticates with GitHub OIDC or
+  a secret scoped to the steps that need it.
 - **Review.** Every change is reviewed before it merges ([CONTRIBUTING.md](CONTRIBUTING.md)).

@@ -11,7 +11,7 @@
 # lakercm_sql_warehouse by name) rather than a cross-bundle ${resources.*}
 # ref, since the warehouse lives in the foundation bundle.
 #
-# It stays on that standard warehouse, not the Reyden (Lakehouse//RT) one:
+# It stays on that standard warehouse, not the Lakehouse//RT one:
 # 8 of the 11 datasets fail there today, for two reasons (tested 2026-09):
 #   - the MLflow view they read, agent_traces_trace_unified, is WITH SCHEMA
 #     BINDING and declares execution_duration_ms DOUBLE over a DECIMAL

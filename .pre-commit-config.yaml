@@ -14,11 +14,11 @@ repos:
       - id: detect-private-key
 
   - repo: https://github.com/psf/black
-    rev: c6755bb741b6481d6b3d3bb563c83fa060db96c9  # frozen: 26.3.1
+    rev: 258e7dbf348bc23cb70b8cdf693481c04634ebcc  # frozen: 26.10.1
     hooks:
       # Heads-up: pinned to a bare SHA, black derives its version from git tags,
       # and pre-commit clones without them -- so `black --version` inside the hook
-      # env reports `0.1.dev1+gc6755bb74`, not 26.3.1. Same commit, so identical
+      # env reports `0.1.dev1+g258e7dbf3`, not 26.10.1. Same commit, so identical
       # formatting; do not "fix" it by reverting to the tag. Nothing asserts the
       # version string (no [tool.black] required-version).
       # No language_version pin: black's output depends only on its version and

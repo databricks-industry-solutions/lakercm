@@ -12,6 +12,7 @@ import SettingsPage from './pages/SettingsPage'
 import AdminPage from './pages/AdminPage'
 import { checkHealth, getCurrentUser } from './api/lakeRcmApi'
 import { AutoVerdictThresholdProvider } from './components/ExtractionComparison'
+import { seedConversationDurability } from './components/ConversationDurabilityNotice/conversationDurabilityStore'
 
 function App() {
   const [, setHealth] = useState(null)
@@ -32,6 +33,9 @@ function App() {
       try {
         const data = await getCurrentUser()
         setCurrentUser(data)
+        // Seeds the chat surfaces' durability notice, once. A missing field
+        // (an older reviewer app) or a failed /api/me changes nothing.
+        seedConversationDurability(data?.conversation_durability)
       } catch (err) {
         console.error('Failed to fetch current user:', err)
       }

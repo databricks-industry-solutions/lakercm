@@ -14,17 +14,20 @@ and Azure workspaces:
     model comes back as a LIST of blocks (`[{"type":"text","text":…}]`), NOT a
     plain string — hence the shape-tolerant parsing in `_extract_text` below.
 
-Auth mirrors services/agent_client.py: a fresh header per call from
-WorkspaceClient (Databricks Apps tokens rotate, so we never cache a client).
+Auth mirrors services/agent_client.py: the app's own client (the boot client,
+its service principal), with its header read fresh on every call, off the
+event loop. The token rotates, so the header is never cached; the client's
+token source refreshes it.
 Audio bytes / base64 are NEVER logged.
 """
 
 import logging
 
 import httpx
-from databricks.sdk import WorkspaceClient
 
 from config import settings
+from services import offload
+from services.agent_client import app_workspace_client
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +46,9 @@ _PREAMBLES = (
 
 
 def _host_headers() -> tuple[str, dict]:
-    """Fresh workspace host + auth headers (token rotates — never cache)."""
-    w = WorkspaceClient()
+    """Workspace host + fresh auth headers (token rotates: never cache them).
+    Blocking: transcribe_audio runs it through offload.run_sdk."""
+    w = app_workspace_client()
     host = (w.config.host or "").rstrip("/")
     headers = dict(w.config._header_factory())
     headers["Content-Type"] = "application/json"
@@ -93,7 +97,7 @@ async def transcribe_audio(audio_bytes: bytes, fmt: str = "wav") -> str:
     import base64
 
     b64 = base64.b64encode(audio_bytes).decode("utf-8")
-    host, headers = _host_headers()
+    host, headers = await offload.run_sdk(_host_headers)
     payload = {
         "messages": [
             {

@@ -169,6 +169,143 @@ describe('ReviewerAssistantPane — agent activity reporting', () => {
   })
 })
 
+describe('ReviewerAssistantPane — tool calls', () => {
+  // The arguments used to arrive as a tool_result carrying them as its output:
+  // every card read "completed" before its tool had run, and its Input section,
+  // drawn only for a non-empty input, never appeared.
+  const header = () =>
+    waitFor(() => {
+      const el = document.querySelector('.tool-card__header')
+      expect(el).toBeTruthy()
+      return el
+    })
+  const section = (name) =>
+    [...document.querySelectorAll('.tool-card__section')].find(
+      (s) => s.querySelector('.tool-card__section-label')?.textContent === name
+    )
+
+  it('shows the arguments a tool was called with, apart from its output', async () => {
+    const user = userEvent.setup()
+    streamReviewerAgent.mockImplementation(
+      stream([
+        { type: 'tool_call', tool: 'search_payer_policy', input: {}, run_id: 'r1' },
+        {
+          type: 'tool_args',
+          tool: 'search_payer_policy',
+          input: { query: 'lumbar MRI prior auth' },
+          run_id: 'r1',
+        },
+        { type: 'tool_result', tool: 'search_payer_policy', output_preview: 'POL-VD-PA-014', run_id: 'r1' },
+        { type: 'done' },
+      ])
+    )
+    renderPane()
+    await send(user)
+    await user.click(await header())
+
+    await waitFor(() => expect(section('Input')?.textContent).toContain('lumbar MRI prior auth'))
+    expect(section('Output').textContent).toContain('POL-VD-PA-014')
+    expect(section('Output').textContent).not.toContain('lumbar MRI')
+  })
+
+  it('keeps a call running after its arguments, until its result arrives', async () => {
+    const user = userEvent.setup()
+    let release
+    const resultSent = new Promise((r) => {
+      release = r
+    })
+    streamReviewerAgent.mockImplementation(async function* () {
+      yield { type: 'tool_call', tool: 'search_payer_policy', input: {}, run_id: 'r1' }
+      yield { type: 'tool_args', tool: 'search_payer_policy', input: { query: 'q1' }, run_id: 'r1' }
+      await resultSent
+      yield { type: 'tool_result', tool: 'search_payer_policy', output_preview: 'ok', run_id: 'r1' }
+      yield { type: 'done' }
+    })
+    renderPane()
+    await send(user)
+    await user.click(await header())
+
+    await waitFor(() => expect(section('Input')?.textContent).toContain('q1'))
+    expect(document.querySelector('.tool-card--running')).toBeTruthy()
+
+    release()
+    await waitFor(() => expect(document.querySelector('.tool-card--done')).toBeTruthy())
+  })
+
+  it('stops the spinner of a call whose result never arrived', async () => {
+    const user = userEvent.setup()
+    streamReviewerAgent.mockImplementation(
+      stream([
+        { type: 'tool_call', tool: 't', input: {}, run_id: 'r1' },
+        { type: 'tool_args', tool: 't', input: {}, run_id: 'r1' },
+        { type: 'done' },
+      ])
+    )
+    renderPane()
+    await send(user)
+
+    await waitFor(() => expect(document.querySelector('.tool-card--done')).toBeTruthy())
+    expect(document.querySelector('.tool-card--running')).toBeNull()
+  })
+})
+
+describe('ReviewerAssistantPane — model messages in one turn', () => {
+  // A turn with a tool call has two model messages, each opened by a
+  // message_start (chatApi.test.jsx pins that against the real AG-UI client).
+  // The pane shows the turn as one bubble, so the second message starts a new
+  // paragraph instead of running on from the first. The exact content is read
+  // back through the bubble's Copy button, which copies message.content as is.
+  const messages = (...texts) =>
+    texts.flatMap((text, i) => [
+      { type: 'message_start', message_id: `m${i + 1}` },
+      { type: 'token', content: text },
+    ])
+
+  const replyTo = async (events) => {
+    streamReviewerAgent.mockImplementation(stream([...events, { type: 'done' }]))
+    const user = userEvent.setup()
+    renderPane()
+    await send(user)
+    await user.click(await screen.findByRole('button', { name: 'Copy response' }))
+    return navigator.clipboard.readText()
+  }
+
+  it('puts a paragraph break between two model messages', async () => {
+    expect(await replyTo(messages('A', 'B'))).toBe('A\n\nB')
+  })
+
+  it('leaves a one-message reply exactly as it streamed', async () => {
+    const events = [
+      { type: 'message_start', message_id: 'm1' },
+      { type: 'token', content: 'Hel' },
+      { type: 'token', content: 'lo' },
+    ]
+    expect(await replyTo(events)).toBe('Hello')
+  })
+
+  it('adds no break after a message that already ends in a newline', async () => {
+    expect(await replyTo(messages('A\n', 'B'))).toBe('A\nB')
+  })
+
+  it('adds nothing for a message that opens and sends no text', async () => {
+    const events = [...messages('A'), { type: 'message_start', message_id: 'm2' }]
+    expect(await replyTo(events)).toBe('A')
+  })
+
+  it('renders the second message as its own block, not run on', async () => {
+    const events = [
+      { type: 'message_start', message_id: 'm1' },
+      { type: 'token', content: "I'll check the extraction." },
+      { type: 'tool_call', tool: 'get_active_review_context', input: {}, run_id: 'r1' },
+      { type: 'tool_result', tool: 'get_active_review_context', output_preview: 'ok', run_id: 'r1' },
+      { type: 'message_start', message_id: 'm2' },
+      { type: 'token', content: '## Findings' },
+    ]
+    expect(await replyTo(events)).toBe("I'll check the extraction.\n\n## Findings")
+    expect(screen.getByRole('heading', { name: 'Findings' })).toBeInTheDocument()
+  })
+})
+
 describe('ReviewerAssistantPane — trace links', () => {
   it('builds an experiment-scoped trace link from the streamed trace id', async () => {
     const user = userEvent.setup()

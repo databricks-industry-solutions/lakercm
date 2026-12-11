@@ -517,5 +517,71 @@ class TestNoScaffoldingLeak(unittest.TestCase):
         self.assertTrue(self.scorer(outputs=None).value)
 
 
+class TestCutTurn(unittest.TestCase):
+    """A cut turn has no answer to judge, so it gets no citation verdict.
+
+    main.py's run() tags a cut AG-UI turn agent.finish_reason = "turn_cancelled"
+    on the trace and on its root span, with the outputs left empty. A cut turn
+    that had retrieved policy used to fail here, and the failure fed the
+    policy-citation alert. The shapes are the ones a real cut leaves: the trace
+    tag and the root attribute, or the attribute alone when the store hasn't
+    written the tag.
+    """
+
+    class _Info:
+        def __init__(self, tags):
+            self.tags = tags
+
+    class _RootSpan:
+        def __init__(self, attributes, parent_id=None):
+            self.span_type = "CHAIN"
+            self.outputs = None
+            self.attributes = attributes
+            self.parent_id = parent_id
+
+    def _trace(self, tags=None, root_attrs=None, child_attrs=None):
+        retriever = _Span("RETRIEVER", [{"metadata": {"policy_id": "POL-VD-MRI-001"}}])
+        retriever.parent_id = "root"
+        spans = [self._RootSpan(root_attrs or {}), retriever]
+        if child_attrs is not None:
+            spans.append(self._RootSpan(child_attrs, parent_id="root"))
+        trace = _Trace(spans)
+        trace.info = self._Info(tags or {})
+        return trace
+
+    CUT = {"agent.finish_reason": "turn_cancelled"}
+
+    def test_a_cut_turn_that_retrieved_policy_is_not_scored(self):
+        for outputs in (None, "", "Let me "):
+            with self.subTest(outputs=outputs):
+                trace = self._trace(tags=self.CUT, root_attrs=self.CUT)
+                self.assertEqual(_verdict(trace, outputs), (None, None))
+
+    def test_either_place_is_enough(self):
+        for tags, root in ((self.CUT, {}), ({}, self.CUT)):
+            with self.subTest(tag=bool(tags), attribute=bool(root)):
+                trace = self._trace(tags=tags, root_attrs=root)
+                self.assertEqual(_verdict(trace, None), (None, None))
+
+    def test_a_json_quoted_attribute_counts(self):
+        # UC-stored spans can read back with values JSON-encoded once more.
+        trace = self._trace(root_attrs={"agent.finish_reason": '"turn_cancelled"'})
+        self.assertEqual(_verdict(trace, None), (None, None))
+
+    def test_every_other_finish_reason_is_still_scored(self):
+        # agent/finish.py's values, including the Responses API's own
+        # "cancelled" (finish.py:104-105), which is not a cut.
+        for reason in ("completed", "length", "unknown", "cancelled", "", None):
+            tag = {"agent.finish_reason": reason}
+            with self.subTest(reason=reason):
+                trace = self._trace(tags=tag, root_attrs=tag)
+                self.assertIs(_verdict(trace, "Prior auth is required.")[0], False)
+                self.assertIs(_verdict(trace, "Required (POL-VD-MRI-001).")[0], True)
+
+    def test_only_the_root_span_counts(self):
+        trace = self._trace(child_attrs=self.CUT)
+        self.assertIs(_verdict(trace, None)[0], False)
+
+
 if __name__ == "__main__":
     unittest.main()

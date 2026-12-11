@@ -5,9 +5,13 @@ Handles document upload to Unity Catalog volumes, retrieval,
 extraction comparisons, and human review submission.
 """
 
+import asyncio
+import contextlib
 import hashlib
 import io
 import logging
+import os
+import re
 from typing import Optional
 from fastapi import (
     APIRouter,
@@ -46,6 +50,7 @@ from dependencies import (
     resolve_user_identity,
 )
 from config import settings
+from services import ingest_poll, offload
 from services.pipeline_trigger import trigger_analytics_pipeline
 
 logger = logging.getLogger(__name__)
@@ -53,43 +58,103 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/documents")
 
 
-def _trigger_documents_pipeline(workspace_client: WorkspaceClient) -> None:
-    """Fire-and-forget pipeline kick for low-latency manual uploads.
+def _failed_detail(what: str) -> str:
+    """A route's 500 detail: "Failed to <what>", no exception text.
 
-    The pipeline runs in triggered mode; the cron job refreshes it every
-    5 minutes. To give app uploads sub-minute visibility, every successful
-    upload also asks the pipeline to start an update immediately. If an
-    update is already in flight, Auto Loader will discover the new file
-    during that run — we treat the API's "update already running" response
-    as success, not an error.
+    A Lakebase or SDK exception can name a host, a role, a table or a volume
+    path, so its text goes to the server log with the route and its traceback,
+    never to the body (as routes/analytics.py does).
     """
-    pipeline_id = settings.pipeline_id
-    if not pipeline_id:
-        logger.warning("PIPELINE_ID not configured; skipping pipeline trigger")
-        return
+    return f"Failed to {what}; see the app logs"
+
+
+# A factory preview slot's reviewer app (lakercm-pv1..pv3; the Apps platform
+# sets DATABRICKS_APP_NAME) reads dev's catalog, so an upload there would land in
+# dev's documents volume and dev's ingest would pick it up. Its Lakebase writes
+# stay on the slot's own branch (scripts/factory_preview.py); this one can't.
+_PREVIEW_SLOT_APP_RE = re.compile(r"^lakercm-pv[1-3]$")
+
+
+def on_preview_slot() -> bool:
+    """Also what keeps the ingest poll off on a slot (main.py)."""
+    return bool(_PREVIEW_SLOT_APP_RE.match(os.getenv("DATABRICKS_APP_NAME", "")))
+
+
+_UNSAFE_NAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def safe_path_segment(name: Optional[str], fallback: str = "document") -> str:
+    """One file-name segment for the documents volume, built from an untrusted
+    name: the last path component only, runs of anything but letters, digits,
+    '.', '_' and '-' replaced by '_', no leading dots, at most 150 characters.
+    A long name is cut in its stem: a suffix bronze reads
+    (ingest_poll.INGEST_SUFFIXES, in any case) stays whole, or the upload
+    would succeed and never be parsed.
+
+    A client chooses an upload's filename, so "../.." in it would otherwise aim
+    the write outside documents_input. The original name is still what the
+    document row records and the UI shows.
+    """
+    base = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    base = _UNSAFE_NAME_CHARS.sub("_", base).lstrip(".")
+    suffix = next(
+        (
+            base[-len(s) :]
+            for s in ingest_poll.INGEST_SUFFIXES
+            if base.lower().endswith(s)
+        ),
+        "",
+    )
+    stem = base[: len(base) - len(suffix)]
+    return (stem[: 150 - len(suffix)] + suffix) or fallback
+
+
+def inline_disposition(name: Optional[str]) -> str:
+    """A Content-Disposition value for serving `name` inline. The plain
+    filename keeps printable ASCII without quotes or backslashes; filename*
+    carries the full name, percent-encoded (RFC 6266)."""
+    from urllib.parse import quote
+
+    name = name or "document"
+    ascii_name = "".join(
+        c if 0x20 <= ord(c) < 0x7F and c not in '"\\' else "_" for c in name
+    )
+    return f"inline; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+# content hash -> [its lock, how many uploads hold or wait for it]. Touched only
+# on the event loop, so it needs no lock of its own; an entry goes when its last
+# upload leaves.
+_upload_locks: dict[str, list] = {}
+
+
+@contextlib.asynccontextmanager
+async def _content_hash_lock(content_hash: str):
+    entry = _upload_locks.get(content_hash)
+    if entry is None:
+        entry = _upload_locks[content_hash] = [asyncio.Lock(), 0]
+    entry[1] += 1
     try:
-        workspace_client.pipelines.start_update(
-            pipeline_id=pipeline_id, full_refresh=False
-        )
-        logger.info("Triggered documents pipeline update: %s", pipeline_id)
-    except Exception as e:
-        # Most common case here is the SDK raising on a "update already
-        # active" 409. That's the expected idempotent path — Auto Loader
-        # picks up the new file in the in-flight run.
-        msg = str(e).lower()
-        if "already" in msg or "conflict" in msg or "409" in msg:
-            logger.debug(
-                "Pipeline %s already updating; new file will be in current run",
-                pipeline_id,
-            )
-        else:
-            logger.warning(
-                "pipelines.start_update(%s) failed: %s (the volume "
-                "file-arrival trigger on lakercm-documents-refresh "
-                "will pick up the file)",
-                pipeline_id,
-                e,
-            )
+        async with entry[0]:
+            yield
+    finally:
+        entry[1] -= 1
+        if entry[1] == 0:
+            del _upload_locks[content_hash]
+
+
+def _trigger_documents_refresh(workspace_client: WorkspaceClient) -> None:
+    """Start lakercm-documents-refresh for the file this upload wrote.
+
+    The job, not the pipeline alone: its load_chunks and refresh_analytics
+    tasks are what put an upload in the agent's document search and the
+    analytics. Skipped while a run is queued or pending, since that run hasn't
+    listed the volume yet. A running one may have, so it gets a follow-up,
+    which the job's queue holds until it ends. Runs after the response is sent,
+    and never raises: if it fails, the ingest poll (services/ingest_poll.py)
+    picks the file up.
+    """
+    ingest_poll.kick_for_upload(workspace_client, ingest_poll.job_id_from(settings))
 
 
 @router.post("/upload", response_model=DocumentUploadResponse)
@@ -104,15 +169,26 @@ async def upload_document(
 ):
     user_email = get_current_user_email(request)
 
+    if on_preview_slot():
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Uploads are off on preview slots: the file would land in dev's "
+                "documents volume."
+            ),
+        )
+
     allowed_types = ["application/pdf", "image/png", "image/jpeg"]
     if file.content_type not in allowed_types:
         raise HTTPException(
             status_code=400, detail="Only PDF, PNG, and JPEG files are allowed"
         )
 
-    file_content = await file.read()
-    file_size = len(file_content)
     max_size = 10 * 1024 * 1024
+    # One byte past the cap, never the whole body: an oversized upload is
+    # refused without holding all of it in memory.
+    file_content = await file.read(max_size + 1)
+    file_size = len(file_content)
     if file_size > max_size:
         raise HTTPException(
             status_code=400,
@@ -122,53 +198,72 @@ async def upload_document(
     try:
         content_hash = hashlib.sha256(file_content).hexdigest()
 
-        existing = db.find_document_by_content_hash(content_hash)
-        if existing:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"Duplicate file detected. A document with identical content "
-                    f"was already uploaded as '{existing['document_name']}' "
-                    f"on {existing['upload_timestamp']}."
-                ),
+        # The check, the upload and the row each await (they run off the event
+        # loop), so two uploads of the same bytes could both pass this
+        # duplicate check before either row exists. One at a time per content
+        # hash, from the check to the row; the two Lakebase calls
+        # run on offload's DB pool inside the lock. Per process:
+        # the app is one process.
+        async with _content_hash_lock(content_hash):
+            existing = await offload.run_db(
+                db.find_document_by_content_hash, content_hash
+            )
+            if existing:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Duplicate file detected. A document with identical content "
+                        f"was already uploaded as '{existing['document_name']}' "
+                        f"on {existing['upload_timestamp']}."
+                    ),
+                )
+
+            timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+            safe_email = safe_path_segment(user_email.split("@")[0], "user")
+            unique_filename = (
+                f"{safe_email}_{timestamp}_{safe_path_segment(file.filename)}"
             )
 
-        timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-        safe_email = user_email.split("@")[0]
-        unique_filename = f"{safe_email}_{timestamp}_{file.filename}"
+            volume_path = f"{ingest_poll.input_dir(settings.catalog, settings.lakercm_schema)}/{unique_filename}"
+            # Stored form must match Auto Loader's path column (a dbfs: URI) —
+            # status sync and the streamed-doc backfill join medical_documents.
+            # file_path against gold_extraction_labels_sync.document_path by exact
+            # string equality, so a bare /Volumes/... row is never matched: it
+            # stays 'processing' forever and the backfill inserts a duplicate.
+            file_path = f"dbfs:{volume_path}"
 
-        volume_path = f"/Volumes/{settings.catalog}/{settings.lakercm_schema}/documents_input/{unique_filename}"
-        # Stored form must match Auto Loader's path column (a dbfs: URI) —
-        # status sync and the streamed-doc backfill join medical_documents.
-        # file_path against gold_extraction_labels_sync.document_path by exact
-        # string equality, so a bare /Volumes/... row is never matched: it
-        # stays 'processing' forever and the backfill inserts a duplicate.
-        file_path = f"dbfs:{volume_path}"
+            # Up to 10 MB: off the event loop, on offload's SDK pool. If this
+            # await is cancelled (server shutdown; a client that disconnects
+            # doesn't cancel it), the upload still finishes on its thread but
+            # the row below isn't written: the file is in the volume with no
+            # row until the streamed-doc backfill adds one. A full DB pool at
+            # the row (offload.Busy, a 503) leaves it the same way.
+            await offload.run_sdk(
+                workspace_client.files.upload,
+                file_path=volume_path,
+                contents=io.BytesIO(file_content),
+                overwrite=False,
+            )
 
-        workspace_client.files.upload(
-            file_path=volume_path, contents=io.BytesIO(file_content), overwrite=False
-        )
+            logger.info("Uploaded document to volume: %s", volume_path)
 
-        logger.info("Uploaded document to volume: %s", volume_path)
+            document_data = {
+                "user_email": user_email,
+                "document_name": file.filename,
+                "file_path": file_path,
+                "file_size": file_size,
+                "document_type": document_type,
+                "notes": notes,
+                "processing_status": ProcessingStatus.PROCESSING,
+                "content_hash": content_hash,
+            }
 
-        document_data = {
-            "user_email": user_email,
-            "document_name": file.filename,
-            "file_path": file_path,
-            "file_size": file_size,
-            "document_type": document_type,
-            "notes": notes,
-            "processing_status": ProcessingStatus.PROCESSING,
-            "content_hash": content_hash,
-        }
+            document_id = await offload.run_db(db.create_document_record, document_data)
 
-        document_id = db.create_document_record(document_data)
-
-        # Ask the pipeline to start an update — Auto Loader will pick the
-        # file out of the volume. Idempotent: if an update is already
-        # running, that's fine. BackgroundTasks runs after the response
-        # is sent so the user doesn't wait on the SDK call.
-        background_tasks.add_task(_trigger_documents_pipeline, workspace_client)
+        # Start the ingest job, which picks the file out of the volume.
+        # BackgroundTasks runs after the response is sent, so the user doesn't
+        # wait on the SDK calls.
+        background_tasks.add_task(_trigger_documents_refresh, workspace_client)
 
         return DocumentUploadResponse(
             id=document_id,
@@ -182,15 +277,26 @@ async def upload_document(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Failed to upload document: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to upload document: {str(e)}"
-        )
+        logger.error("POST /api/documents/upload failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail=_failed_detail("upload document"))
     finally:
         await file.close()
 
 
 _VALID_STATUS_FILTERS = {"processing", "pending", "reviewed", "auto_verified"}
+
+
+def _name_reviewers(documents: list, latest_reviews: dict) -> None:
+    """Put each document's latest review and its reviewer's name on the row."""
+    for doc in documents:
+        review = latest_reviews.get(str(doc["id"]))
+        if review:
+            doc["review_verdict"] = review["verdict"]
+            doc["review_reviewer_email"] = review["reviewer_email"]
+            identity = resolve_user_identity(review["reviewer_email"])
+            doc["review_reviewer_name"] = (
+                identity.get("display_name") or review["reviewer_email"]
+            )
 
 
 @router.get("/", response_model=DocumentListResponse)
@@ -217,41 +323,40 @@ async def list_documents(
         if not search_term:
             search_term = None
 
-        documents = db.list_all_documents(
-            include_auto_verified=include_auto_verified,
-            limit=limit,
-            offset=offset,
-            status_filter=status_filter,
-            search=search_term,
-        )
+        def read():
+            documents = db.list_all_documents(
+                include_auto_verified=include_auto_verified,
+                limit=limit,
+                offset=offset,
+                status_filter=status_filter,
+                search=search_term,
+            )
 
-        total = db.count_all_documents(
-            include_auto_verified=include_auto_verified,
-            status_filter=status_filter,
-            search=search_term,
-        )
+            total = db.count_all_documents(
+                include_auto_verified=include_auto_verified,
+                status_filter=status_filter,
+                search=search_term,
+            )
 
-        doc_ids = [str(d["id"]) for d in documents]
-        latest_reviews = db.get_latest_review_per_document(doc_ids)
+            doc_ids = [str(d["id"]) for d in documents]
+            return documents, total, db.get_latest_review_per_document(doc_ids)
 
-        for doc in documents:
-            review = latest_reviews.get(str(doc["id"]))
-            if review:
-                doc["review_verdict"] = review["verdict"]
-                doc["review_reviewer_email"] = review["reviewer_email"]
-                identity = resolve_user_identity(review["reviewer_email"])
-                doc["review_reviewer_name"] = (
-                    identity.get("display_name") or review["reviewer_email"]
-                )
+        # The Lakebase reads on offload's DB pool, then one SCIM call per
+        # reviewer not seen yet on its SDK pool: off the event loop, one pool
+        # per hop.
+        documents, total, latest_reviews = await offload.run_db(read)
+        await offload.run_sdk(_name_reviewers, documents, latest_reviews)
 
         return DocumentListResponse(
             documents=documents, total_count=total, limit=limit, offset=offset
         )
 
+    except HTTPException:
+        # offload.Busy: the pool is full; its 503 + Retry-After goes as is.
+        raise
     except Exception as e:
-        raise HTTPException(
-            status_code=500, detail=f"Failed to list documents: {str(e)}"
-        )
+        logger.error("GET /api/documents/ failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail=_failed_detail("list documents"))
 
 
 @router.get("/status-counts", response_model=DocumentStatusCountsResponse)
@@ -261,13 +366,16 @@ async def get_document_status_counts(
 ):
     """Counts for the dashboard Documents Processed tile."""
     try:
-        counts = db.get_status_counts(include_auto_verified=include_auto_verified)
-        return DocumentStatusCountsResponse(**counts)
-    except Exception as e:
-        logger.error("Failed to get status counts: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to get status counts: {str(e)}"
+        counts = await offload.run_db(
+            db.get_status_counts, include_auto_verified=include_auto_verified
         )
+        return DocumentStatusCountsResponse(**counts)
+    except HTTPException:
+        # offload.Busy: the pool is full; its 503 + Retry-After goes as is.
+        raise
+    except Exception as e:
+        logger.error("GET /api/documents/status-counts failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail=_failed_detail("get status counts"))
 
 
 @router.get("/drafts", response_model=dict)
@@ -282,11 +390,14 @@ async def list_review_drafts(
     "drafts" and 404 on a UUID parse. Same reason /status-counts sits above it.
 
     Never fails the list page: an error returns an empty set, because a missing
-    badge is a cosmetic loss and a 500 here would break the queue.
+    badge is a cosmetic loss and a 500 here would break the queue. A full DB
+    pool (offload.Busy) is no badge too.
     """
     user_email = get_current_user_email(request)
     try:
-        return {"document_ids": db.list_review_draft_ids(user_email)}
+        return {
+            "document_ids": await offload.run_db(db.list_review_draft_ids, user_email)
+        }
     except Exception as e:
         logger.warning("draft id lookup failed: %s", e)
         return {"document_ids": []}
@@ -298,7 +409,7 @@ async def get_document(
     document_id: str,
     db=Depends(get_lakercm_db),
 ):
-    try:
+    def read():
         document = db.get_document_by_id(document_id)
 
         if not document:
@@ -316,10 +427,22 @@ async def get_document(
             document=document, elements=elements, extractions=extractions
         )
 
+    try:
+        # Off the event loop, on offload's DB pool.
+        return await offload.run_db(read)
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get document: {str(e)}")
+        logger.error("GET /api/documents/%s failed: %s", document_id, e, exc_info=True)
+        raise HTTPException(status_code=500, detail=_failed_detail("get document"))
+
+
+def _download(workspace_client: WorkspaceClient, path: str) -> Optional[bytes]:
+    """The file's bytes, or None when Files returns no content."""
+    download = workspace_client.files.download(path)
+    if download.contents is None:
+        return None
+    return download.contents.read()
 
 
 @router.get("/{document_id}/image")
@@ -330,7 +453,7 @@ async def get_document_image(
     workspace_client: WorkspaceClient = Depends(get_workspace_client),
     db=Depends(get_lakercm_db),
 ):
-    try:
+    def read():
         document = db.get_document_by_id(document_id)
 
         if not document:
@@ -361,28 +484,36 @@ async def get_document_image(
             if page_images[idx]:
                 serve_path = page_images[idx]
                 served_content_type = "image/png"
+        return document_name, serve_path, served_content_type
 
-        download = workspace_client.files.download(serve_path)
-
-        if download.contents is None:
+    try:
+        # The Lakebase reads on offload's DB pool, then the download and its
+        # read on its SDK pool: off the event loop, one pool per hop.
+        document_name, serve_path, served_content_type = await offload.run_db(read)
+        content = await offload.run_sdk(_download, workspace_client, serve_path)
+        if content is None:
             raise HTTPException(status_code=404, detail="File content not available")
 
-        content = download.contents.read()
         return Response(
             content=content,
             media_type=served_content_type,
             headers={
-                "Content-Disposition": f'inline; filename="{document_name}"',
+                "Content-Disposition": inline_disposition(document_name),
                 "Cache-Control": "private, max-age=3600",
+                # Served inline: the browser must use media_type, never sniff
+                # an upload into something it would run.
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Failed to serve document image: %s", e, exc_info=True)
+        logger.error(
+            "GET /api/documents/%s/image failed: %s", document_id, e, exc_info=True
+        )
         raise HTTPException(
-            status_code=500, detail=f"Failed to load document image: {str(e)}"
+            status_code=500, detail=_failed_detail("load document image")
         )
 
 
@@ -392,7 +523,7 @@ async def get_extraction_comparisons(
     document_id: str,
     db=Depends(get_lakercm_db),
 ):
-    try:
+    def read():
         document = db.get_document_by_id(document_id)
 
         if not document:
@@ -411,12 +542,20 @@ async def get_extraction_comparisons(
             items=items,
         )
 
+    try:
+        # Off the event loop, on offload's DB pool.
+        return await offload.run_db(read)
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Failed to get extraction comparisons: %s", e, exc_info=True)
+        logger.error(
+            "GET /api/documents/%s/comparisons failed: %s",
+            document_id,
+            e,
+            exc_info=True,
+        )
         raise HTTPException(
-            status_code=500, detail=f"Failed to get extraction comparisons: {str(e)}"
+            status_code=500, detail=_failed_detail("get extraction comparisons")
         )
 
 
@@ -431,7 +570,7 @@ async def submit_extraction_review(
 ):
     user_email = get_current_user_email(request)
 
-    try:
+    def write():
         document = db.get_document_by_id(document_id)
 
         if not document:
@@ -470,6 +609,11 @@ async def submit_extraction_review(
             db.delete_review_draft(document_id, user_email)
         except Exception as e:
             logger.warning("draft cleanup skipped for %s: %s", document_id, e)
+        return result
+
+    try:
+        # Off the event loop, on offload's DB pool, in one hop.
+        result = await offload.run_db(write)
 
         # Refresh review analytics event-driven — the file-arrival path only
         # covers document ingestion, not a human verdict landing in Lakebase.
@@ -480,9 +624,11 @@ async def submit_extraction_review(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Failed to submit extraction review: %s", e, exc_info=True)
+        logger.error(
+            "POST /api/documents/%s/review failed: %s", document_id, e, exc_info=True
+        )
         raise HTTPException(
-            status_code=500, detail=f"Failed to submit extraction review: {str(e)}"
+            status_code=500, detail=_failed_detail("submit extraction review")
         )
 
 
@@ -492,7 +638,7 @@ async def get_extraction_review(
     document_id: str,
     db=Depends(get_lakercm_db),
 ):
-    try:
+    def read():
         document = db.get_document_by_id(document_id)
 
         if not document:
@@ -507,12 +653,17 @@ async def get_extraction_review(
 
         return HumanReviewResponse(**review)
 
+    try:
+        # Off the event loop, on offload's DB pool.
+        return await offload.run_db(read)
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Failed to get extraction review: %s", e, exc_info=True)
+        logger.error(
+            "GET /api/documents/%s/review failed: %s", document_id, e, exc_info=True
+        )
         raise HTTPException(
-            status_code=500, detail=f"Failed to get extraction review: {str(e)}"
+            status_code=500, detail=_failed_detail("get extraction review")
         )
 
 
@@ -528,7 +679,8 @@ async def get_document_notes(
     than 404, so the frontend can render the editor without special-casing.
     """
     user_email = get_current_user_email(request)
-    try:
+
+    def read():
         document = db.get_document_by_id(document_id)
         if not document:
             raise HTTPException(status_code=404, detail="Document not found")
@@ -539,12 +691,18 @@ async def get_document_notes(
                 document_id=document_id, user_email=user_email, note_text=""
             )
         return DocumentNoteResponse(**note)
+
+    try:
+        # Off the event loop, on offload's DB pool.
+        return await offload.run_db(read)
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Failed to get document notes: %s", e, exc_info=True)
+        logger.error(
+            "GET /api/documents/%s/notes failed: %s", document_id, e, exc_info=True
+        )
         raise HTTPException(
-            status_code=500, detail=f"Failed to get document notes: {str(e)}"
+            status_code=500, detail=_failed_detail("get document notes")
         )
 
 
@@ -557,7 +715,8 @@ async def save_document_notes(
 ):
     """Create or replace the current reviewer's notepad for a document."""
     user_email = get_current_user_email(request)
-    try:
+
+    def write():
         document = db.get_document_by_id(document_id)
         if not document:
             raise HTTPException(status_code=404, detail="Document not found")
@@ -568,12 +727,18 @@ async def save_document_notes(
             note_text=body.note_text or "",
         )
         return DocumentNoteResponse(**result)
+
+    try:
+        # Off the event loop, on offload's DB pool.
+        return await offload.run_db(write)
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Failed to save document notes: %s", e, exc_info=True)
+        logger.error(
+            "POST /api/documents/%s/notes failed: %s", document_id, e, exc_info=True
+        )
         raise HTTPException(
-            status_code=500, detail=f"Failed to save document notes: {str(e)}"
+            status_code=500, detail=_failed_detail("save document notes")
         )
 
 
@@ -590,7 +755,8 @@ async def get_review_draft(
     never treats a missing draft as an error.
     """
     user_email = get_current_user_email(request)
-    try:
+
+    def read():
         document = db.get_document_by_id(document_id)
         if not document:
             raise HTTPException(status_code=404, detail="Document not found")
@@ -601,13 +767,17 @@ async def get_review_draft(
                 document_id=document_id, user_email=user_email, exists=False
             )
         return ReviewDraftResponse(**draft, exists=True)
+
+    try:
+        # Off the event loop, on offload's DB pool.
+        return await offload.run_db(read)
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Failed to get review draft: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to get review draft: {str(e)}"
+        logger.error(
+            "GET /api/documents/%s/draft failed: %s", document_id, e, exc_info=True
         )
+        raise HTTPException(status_code=500, detail=_failed_detail("get review draft"))
 
 
 @router.post("/{document_id}/draft", response_model=ReviewDraftResponse)
@@ -629,7 +799,8 @@ async def save_review_draft(
     endpoint is the point.
     """
     user_email = get_current_user_email(request)
-    try:
+
+    def write():
         document = db.get_document_by_id(document_id)
         if not document:
             raise HTTPException(status_code=404, detail="Document not found")
@@ -642,13 +813,17 @@ async def save_review_draft(
             corrections=body.corrections,
         )
         return ReviewDraftResponse(**result, exists=True)
+
+    try:
+        # Off the event loop, on offload's DB pool.
+        return await offload.run_db(write)
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Failed to save review draft: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to save review draft: {str(e)}"
+        logger.error(
+            "POST /api/documents/%s/draft failed: %s", document_id, e, exc_info=True
         )
+        raise HTTPException(status_code=500, detail=_failed_detail("save review draft"))
 
 
 @router.delete("/{document_id}/draft", response_model=dict)
@@ -660,12 +835,18 @@ async def discard_review_draft(
     """Discard the current reviewer's draft without submitting anything."""
     user_email = get_current_user_email(request)
     try:
-        deleted = db.delete_review_draft(document_id, user_email)
+        # Off the event loop, on offload's DB pool.
+        deleted = await offload.run_db(db.delete_review_draft, document_id, user_email)
         return {"deleted": deleted}
+    except HTTPException:
+        # offload.Busy: the pool is full; its 503 + Retry-After goes as is.
+        raise
     except Exception as e:
-        logger.error("Failed to discard review draft: %s", e, exc_info=True)
+        logger.error(
+            "DELETE /api/documents/%s/draft failed: %s", document_id, e, exc_info=True
+        )
         raise HTTPException(
-            status_code=500, detail=f"Failed to discard review draft: {str(e)}"
+            status_code=500, detail=_failed_detail("discard review draft")
         )
 
 
@@ -675,7 +856,7 @@ async def delete_document(
     document_id: str,
     db=Depends(get_lakercm_db),
 ):
-    try:
+    def write():
         document = db.get_document_by_id(document_id)
 
         if not document:
@@ -683,14 +864,18 @@ async def delete_document(
 
         db.soft_delete_document(document_id)
 
+    try:
+        # Off the event loop, on offload's DB pool.
+        await offload.run_db(write)
         return {"message": "Document deleted successfully", "document_id": document_id}
 
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(
-            status_code=500, detail=f"Failed to delete document: {str(e)}"
+        logger.error(
+            "DELETE /api/documents/%s failed: %s", document_id, e, exc_info=True
         )
+        raise HTTPException(status_code=500, detail=_failed_detail("delete document"))
 
 
 @router.post("/sync-status")
@@ -706,8 +891,12 @@ async def sync_document_status(
     Reads exclusively from Lakebase. The pipeline makes the call
     (gold_extraction_labels.sql): confidence at or above the threshold AND no
     invalid or non-billable code or missing member ID.
+
+    The reads and every write run in one hop on offload's DB pool, off the
+    event loop: one write per changed document, with no cap.
     """
-    try:
+
+    def sync():
         processing = db.get_pending_documents()
         needs_resync = db.get_documents_needing_timestamp_resync()
         pending_recheck = db.get_unreviewed_ready_documents()
@@ -778,8 +967,13 @@ async def sync_document_status(
             "auto_verified_paths": auto_verified_paths,
         }
 
+    try:
+        return await offload.run_db(sync)
+    except HTTPException:
+        # offload.Busy: the pool is full; its 503 + Retry-After goes as is.
+        raise
     except Exception as e:
-        logger.error("Failed to sync document status: %s", e, exc_info=True)
+        logger.error("POST /api/documents/sync-status failed: %s", e, exc_info=True)
         raise HTTPException(
-            status_code=500, detail=f"Failed to sync document status: {str(e)}"
+            status_code=500, detail=_failed_detail("sync document status")
         )

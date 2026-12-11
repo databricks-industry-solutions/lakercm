@@ -43,8 +43,7 @@ mlflow.db
 # Local Claude Code project state (per-machine)
 .claude/
 
-# Working plans and handoff notes. They stay on the machine that wrote them;
-# anything a reader of the repo needs belongs in docs/ proper.
+# Working plans and handoff notes. They stay on the machine that wrote them.
 docs/plans/
 plans/
 
@@ -56,6 +55,12 @@ scripts/load_test/results/
 bundles/genie/*.geniespace.json
 # Rendered ontology sidecar (Domains & Pages; source is scripts/ontology_content.py)
 bundles/genie/*.ontology.json
+# The Denials & Root Cause space (source: scripts/denials_rca_space_content.py)
+bundles/denials_rca/*.geniespace.json
+# The demos bundle's rendered Denial Trends space (from its .template.json) and
+# the site app's built pages (site_build writes them from site/ on each deploy)
+bundles/demos/*.geniespace.json
+bundles/demos/site_app/site/
 
 # Coding-agent local state (per-machine)
 .pi/

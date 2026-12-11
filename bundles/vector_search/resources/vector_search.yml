@@ -1,11 +1,56 @@
 # =============================================================================
-# Vector Search resources — NOT managed as terraform resources.
+# Vector Search resources: the payer-policy endpoint and index, ADOPTED.
 # =============================================================================
-# The payer-policy endpoint + index are created by the deploy orchestrator's
-# post-deploy hook (scripts/deploy_all.py -> bundle_registry:
-# vector_search.post += vector_index -> scripts/create_vector_index.py), which
-# is idempotent (skip-if-exists, else re-sync) and best-effort (a workspace
-# without Vector Search warns instead of failing the deploy; the agent tool
-# degrades gracefully). Same pattern as the semantic/governance layers and the
-# Lakebase runtime steps — this bundle deploys zero resources but owns the step.
-resources: {}
+# These objects already exist on dev, staging
+# and prod: scripts/create_vector_index.py created them as a deploy post step,
+# which was retired when the agent's search_payer_policy moved to Lakebase
+# (public.policy_chunks). Nothing reads them any more, and
+# nothing in a deploy creates or syncs them.
+#
+# They are declared here only so the deploy can remove them through this
+# bundle's state (the index, then the endpoint). A bundle can only delete what
+# its state holds, so the vs_bind pre step (scripts/vs_bind.py) binds each one
+# to its existing object BEFORE the deploy, and fails closed: a missing object,
+# a spec that doesn't match the live one, or a different id already in state
+# binds nothing and fails the deploy. After the bind the plan must be unchanged
+# (every key `skip`), so the deploy creates, updates and deletes nothing.
+# A workspace where neither object exists and neither is in state (a fresh
+# public deploy) skips this bundle with one line.
+#
+# The two keys below are vs_bind's bind set for dev, staging and prod
+# (scripts/bundle_registry.py, vector_search `bound`). A test pins them
+# together. Names come per target from the existing variables:
+#   dev      lakercm-policy-endpoint-dev       <catalog>.lakercm_dev.payer_policy_index
+#   staging  lakercm-policy-endpoint-staging   <catalog>.lakercm_staging.payer_policy_index
+#   prod     lakercm-policy-endpoint           <catalog>.lakercm.payer_policy_index
+# The fields are what create_vector_index.py created them with (:114-116 and
+# :423-439) AND what the Vector Search GET returns for all six live objects
+# (qa, 2026-12-08, qa-w29-vs-specs.json): STANDARD endpoints, no budget policy
+# or custom tags; DELTA_SYNC TRIGGERED indexes, subtype HYBRID (the server's
+# default, which the script didn't set), content embedded with
+# databricks-gte-large-en. Two create-time fields are left out on purpose: the
+# GET doesn't return columns_to_sync (UC's table metadata shows the script's 8
+# columns on all three) or embedding_writeback_table (opt_out), so declaring
+# either would read as a change. Staging's index has payload logging on and
+# dev's and prod's off; it isn't a create field, so nothing here sets it.
+# Don't change a value without the live object's spec: vs_bind refuses a
+# mismatch, and on an index most fields are immutable (a change is a recreate).
+resources:
+  vector_search_endpoints:
+    policy_endpoint:
+      name: ${var.vector_search_endpoint}
+      endpoint_type: STANDARD
+
+  vector_search_indexes:
+    payer_policy_index:
+      name: ${var.catalog}.${var.lakercm_schema}.payer_policy_index
+      endpoint_name: ${resources.vector_search_endpoints.policy_endpoint.name}
+      primary_key: policy_id
+      index_type: DELTA_SYNC
+      index_subtype: HYBRID
+      delta_sync_index_spec:
+        source_table: ${var.catalog}.${var.lakercm_schema}.ref_payer_policy
+        pipeline_type: TRIGGERED
+        embedding_source_columns:
+          - name: content
+            embedding_model_endpoint_name: databricks-gte-large-en

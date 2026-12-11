@@ -66,15 +66,15 @@ targets:
       # over CI's values: sharing prod's group would give the dev agent prod's
       # checkpoint role, since group membership is what grants it.
       checkpoint_group_name: "lakercm-checkpoint-runtime-dev"
-      # dev's own routing-tier model services (bundles/ai_gateway, dev only), and
-      # complexity-tiered routing ON. Both belong HERE and not in variables.yml:
-      # a default there applies to every target, and bundles/ai_gateway is
-      # targets=("dev",) — so prod has no tier services to name. Enabling it
-      # globally would deploy prod's agent app pointing at three UC model
-      # services that do not exist there, and every routed prod turn would fail.
-      # prod keeps the variables.yml defaults ("false" / "none") and its
-      # terraform-managed blend. The non-routed blend, agent_llm_endpoint,
-      # already names dev's own lakercm-agent-llm by default.
+      # dev's own routing-tier model services (bundles/ai_gateway declares the
+      # tiers for dev only), and complexity-tiered routing ON. Both belong HERE
+      # and not in variables.yml: a default there applies to every target, and
+      # prod has no tier services to name. Enabling it globally would deploy
+      # prod's agent app pointing at three UC model services that do not exist
+      # there, and every routed prod turn would fail. prod keeps the
+      # variables.yml defaults ("false" / "none") and only the blend. The
+      # non-routed blend, agent_llm_endpoint, names each target's own
+      # lakercm-agent-llm by default.
       agent_routing_enabled: "true"
       agent_llm_endpoint_low: "${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-low"
       agent_llm_endpoint_med: "${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-med"
@@ -82,6 +82,57 @@ targets:
       # The jobs and alerts set pause_status explicitly, which the preset above
       # cannot override; unpaused, dev ran a 5-minute pipeline refresh and kept
       # its warehouse awake with 5-minute alert queries.
+      schedule_pause_status: "PAUSED"
+
+  staging:
+    # The exact release, on prod's settings, before prod. CD deploys it on
+    # every push to main, and prod's deploy needs it to succeed
+    # (.github/workflows/cd.yml). It lives in prod's workspace beside prod, so
+    # everything it deploys carries its own name: "_staging" on the
+    # control-plane names, "-staging" on the apps, pipelines and Vector Search
+    # endpoint, and its own schema, lakercm_staging. Every other value is
+    # prod's, from variables.yml and the prod blocks it copies in each bundle.
+    # scripts/tests/test_staging_target.py pins that: staging equals prod
+    # except the names below and two logged deviations.
+    #
+    # Lakebase: a long-lived branch `staging` of prod's project, a child of
+    # `production`, so the reviewer's boot migrations run first on a copy of
+    # prod's data. Copy-on-write: nothing written here reaches production.
+    # Staging never declares prod's project (bundles/lakebase/resources/
+    # prod_project.yml is prod-only).
+    #
+    # Deviations from prod:
+    #   - schedule_pause_status PAUSED: the periodic crons and alert schedules
+    #     stay off. The ingest trigger stays as prod's (UNPAUSED).
+    #   - the branch's endpoint suspends after 300 s (prod's 7200 s).
+    #
+    # Deploy it only through CD: scripts/deploy_all.py refuses staging outside
+    # GitHub Actions.
+    mode: production
+    workspace:
+      root_path: /Workspace/Users/${var.user_email}/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      name_suffix: "_staging"
+      app_name: "lakercm-staging"
+      agent_app_name: "lakercm-agent-staging"
+      medical_documents_pipeline_name: "lakercm-documents-pipeline-staging"
+      analytics_pipeline_name: "lakercm-analytics-pipeline-staging"
+      ehr_pipeline_name: "lakercm-ehr-pipeline-staging"
+      # Also set in the staging GitHub Environment
+      # (.github/environments/staging.env), because an Environment variable
+      # beats this value: copied from prod, LAKERCM_SCHEMA would aim staging at
+      # prod's schema.
+      lakercm_schema: "lakercm_staging"
+      app_warehouse_name: "lakercm_sql_warehouse_staging"
+      rt_warehouse_name: "lakercm_rt_warehouse_staging"
+      # Its own endpoint, not dev's: dev's CD sets that endpoint's grants
+      # authoritatively, so a shared one could lose staging's grant on
+      # every dev deploy. It bills around the clock; sharing is a
+      # follow-up.
+      vector_search_endpoint: "lakercm-policy-endpoint-staging"
+      lakebase_project_id: "lakercm"
+      lakebase_branch_id: "staging"
+      checkpoint_group_name: "lakercm-checkpoint-runtime-staging"
       schedule_pause_status: "PAUSED"
 
   prod:
@@ -98,3 +149,13 @@ targets:
       # bundle (lookup consumer) compute the byte-identical name.
       medical_documents_pipeline_name: "lakercm-documents-pipeline"
       analytics_pipeline_name: "lakercm-analytics-pipeline"
+      ehr_pipeline_name: "lakercm-ehr-pipeline"
+      # prod's own Lakebase project, declared in bundles/lakebase/resources/
+      # prod_project.yml. Like dev's, a new project's default branch is
+      # `production`, with its read-write endpoint `primary`.
+      lakebase_project_id: "lakercm"
+      lakebase_branch_id: "production"
+      # prod's own checkpoint group, created by the deploy with the agent SP in
+      # it, exactly as dev's is; it exports checkpoint_role_name /
+      # checkpoint_group_id over the env file's or CI's values.
+      checkpoint_group_name: "lakercm-checkpoint-runtime"

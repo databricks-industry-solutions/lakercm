@@ -85,6 +85,12 @@ def _install_stubs() -> None:
     sdk_sql.StatementState = types.SimpleNamespace(
         PENDING="PENDING", RUNNING="RUNNING", SUCCEEDED="SUCCEEDED"
     )
+    # services/warehouse.run_statement's. No QueryTag: like an older
+    # SDK, so warehouse.py's untagged fallback is what imports here.
+    sdk_sql.ExecuteStatementRequestOnWaitTimeout = types.SimpleNamespace(
+        CONTINUE=_Enum("CONTINUE")
+    )
+    sdk_sql.StatementResponse = types.SimpleNamespace
     sdk_service = types.ModuleType("databricks.sdk.service")
     sdk_service.sql = sdk_sql
     dbx_sdk.service = sdk_service
@@ -182,7 +188,10 @@ class FakeDB:
         self.last_include_withheld = include_withheld
         return self._rows
 
-    def insert_review_proposal(self, **kwargs):
+    def insert_review_proposal(self, supersede_pending=False, **kwargs):
+        if supersede_pending:
+            # lakehouse_db supersedes in the insert's own transaction.
+            self.superseded.append((kwargs["document_id"], kwargs["correction_key"]))
         self.inserted.append(kwargs)
         row = dict(kwargs)
         row.setdefault("id", "p-1")
@@ -310,6 +319,25 @@ class TestRemediationRoute(unittest.TestCase):
         finally:
             rp.fetch_flagged_items = orig
         self.assertEqual(ctx.exception.status_code, 503)
+        # The warehouse's message (it can name tables) stays in the log.
+        self.assertEqual(ctx.exception.detail, proposals.REMEDIATION_UNAVAILABLE_DETAIL)
+        self.assertNotIn("RT down", ctx.exception.detail)
+
+    def test_a_warehouse_deadline_is_the_one_504(self):
+        db = FakeDB(doc={"file_path": "dbfs:/x/a.pdf"})
+
+        def _late(*a, **k):
+            raise proposals.WarehouseTimeout(proposals.TIMED_OUT_DETAIL)
+
+        with _patch(rp, "fetch_flagged_items", _late):
+            with self.assertRaises(_HTTPException) as ctx:
+                _run(
+                    proposals.get_document_remediation(
+                        DOC_ID, db=db, workspace_client=None
+                    )
+                )
+        self.assertEqual(ctx.exception.status_code, 504)
+        self.assertEqual(ctx.exception.detail, "Warehouse query timed out")
 
 
 class TestHoldReasonsRoute(unittest.TestCase):
@@ -423,6 +451,27 @@ class TestHoldReasonsRoute(unittest.TestCase):
                     )
                 )
         self.assertEqual(ctx.exception.status_code, 503)
+        # Fixed text; the warehouse's message stays in the log.
+        self.assertEqual(
+            ctx.exception.detail, proposals.HOLD_REASONS_UNAVAILABLE_DETAIL
+        )
+        self.assertNotIn("warehouse down", ctx.exception.detail)
+
+    def test_a_blocking_read_past_its_deadline_is_the_one_504(self):
+        db = FakeDB(doc=self.DOC)
+
+        def late(*a, **k):
+            raise proposals.WarehouseTimeout(proposals.TIMED_OUT_DETAIL)
+
+        with _patch(rp, "fetch_routing_decision", late):
+            with self.assertRaises(_HTTPException) as ctx:
+                _run(
+                    proposals.get_document_hold_reasons(
+                        DOC_ID, db=db, workspace_client=None
+                    )
+                )
+        self.assertEqual(ctx.exception.status_code, 504)
+        self.assertEqual(ctx.exception.detail, "Warehouse query timed out")
 
     def test_an_advisory_failure_degrades_instead_of_failing(self):
         """ "Could not check" and "nothing to report" look identical for an

@@ -98,6 +98,14 @@ targets:
             schema: ${var.lakercm_schema}
             name: documents_pipeline_events_dev
 
+  # staging runs prod's settings (bundles/_shared/targets.yml), so it copies
+  # prod's block; scripts/tests/test_staging_target.py keeps the two equal.
+  staging:
+    resources:
+      pipelines:
+        medical_documents_pipeline:
+          development: false
+
   prod:
     resources:
       pipelines:

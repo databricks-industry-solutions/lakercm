@@ -1,19 +1,20 @@
 # =============================================================================
-# The agent's non-routed LLM: dev's own Unity AI Gateway model service
+# The agent's non-routed LLM: each target's own Unity AI Gateway model service
 # =============================================================================
 # var.agent_llm_endpoint names <catalog>.<schema>.lakercm-agent-llm, the
 # blend the agent calls whenever routing is off (and the base every tier falls
-# back to in Phase 1). In prod that service is terraform-managed
-# (infra/ai_gateway/main.tf, imported from a live service). dev had none at all,
-# so its agent had no LLM.
+# back to in Phase 1). Declared for every target, so dev and prod each get one
+# in their own schema.
 #
-# This bundle deploys for the dev target only (scripts/bundle_registry.py), so
-# this declares dev's copy and never touches prod's. It mirrors
-# infra/ai_gateway/main.tf's roster: an even 20% across five reasoning models
-# that tool-call via the gateway /responses API, with Claude Opus 5 as the
-# fallback. Keep the two in step when the roster changes. It lives outside
-# model_services.yml because that file holds the routing tiers, which
-# scripts/probe_tier_destinations.py checks as tiers.
+# The roster: an even 25% across four reasoning models that tool-call via the
+# gateway /responses API, falling back to Claude Opus 5, then GPT-5.6 Sol. It
+# lives outside model_services.yml because that file holds the routing tiers,
+# which scripts/probe_tier_destinations.py checks as tiers.
+#
+# prod was meant to run a Terraform-imported copy (infra/ai_gateway), but the
+# prod target's workspace has no lakercm schema and so no service to adopt:
+# prod's is greenfield and lives here with dev's. Only the comment differs per
+# target (targets.prod below), which keeps dev's resource byte-identical.
 # =============================================================================
 
 resources:
@@ -21,42 +22,47 @@ resources:
     agent_llm:
       parent: schemas/${var.catalog}.${var.lakercm_schema}
       model_service_id: lakercm-agent-llm
-      comment: "LakeRCM agent LLM (dev) — even 20% blend across five models; fails over to Claude Opus 5."
+      comment: "LakeRCM agent LLM (dev) — even 25% blend across four models; fails over to Claude Opus 5, then GPT-5.6 Sol."
       config:
         routing:
           destinations:
             - destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
               name: system.ai.databricks-claude-opus-5
-              traffic_percentage: 20
+              traffic_percentage: 25
               pay_per_token_config:
                 model: models/system.ai.databricks-claude-opus-5
             - destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
               name: system.ai.databricks-gpt-5-6-sol
-              traffic_percentage: 20
+              traffic_percentage: 25
               pay_per_token_config:
                 model: models/system.ai.databricks-gpt-5-6-sol
             - destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
               name: system.ai.databricks-glm-5-3
-              traffic_percentage: 20
+              traffic_percentage: 25
               pay_per_token_config:
                 model: models/system.ai.databricks-glm-5-3
-            # databricks-deepseek-v4-pro-0813 was here and is DEPRECATED: the
-            # gateway 400s it with "This endpoint ... is deprecated", so a fifth
-            # of every agent turn failed. Confirmed by direct invocation
-            # (2026-09-30) -- and note the serving-endpoints API still reports it
-            # state.ready=READY, so endpoint health does NOT catch this; only an
-            # actual call does. v4-1-flash is the current DeepSeek on this
-            # workspace and was verified to answer before this edit.
-            - destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
-              name: system.ai.databricks-deepseek-v4-1-flash
-              traffic_percentage: 20
-              pay_per_token_config:
-                model: models/system.ai.databricks-deepseek-v4-1-flash
+            # No DeepSeek arm. Each DeepSeek this blend carried failed every
+            # call routed to it, so a fifth of agent calls failed:
+            #   * deepseek-v4-pro-0813: 400 "This endpoint ... is deprecated"
+            #     (direct invocation, 2026-09-30);
+            #   * deepseek-v4-1-flash: 404 "Pay-per-token for this model is
+            #     disabled" (staging's payload table, 2026-11-24); the
+            #     retired-models policy has it retired 2026-11-19. The opus-5
+            #     fallback below did NOT take over the 404.
+            # The serving-endpoints API reported both as state.ready=READY, so
+            # endpoint health doesn't catch this; only an actual call does. Both
+            # are in RETIRED_MODELS (scripts/tests/test_deploy_lib.py). Their
+            # share went to the other arms, not to a new, unchecked model.
             - destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
               name: system.ai.databricks-kimi-k3
-              traffic_percentage: 20
+              traffic_percentage: 25
               pay_per_token_config:
                 model: models/system.ai.databricks-kimi-k3
+          # Tried in this order after a primary fails (the SDK's
+          # ModelServiceConfigFallbackConfig: "tried in the listed order"). The
+          # docs' examples of a failed request are 429 and 5xx, and the retired
+          # DeepSeek's 404 got no fallback. Opus 5 is also a primary, so a 429
+          # on it would retry itself; GPT-5.6 Sol (another provider) is second.
           fallback:
             destinations:
               - destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
@@ -64,6 +70,11 @@ resources:
                 traffic_percentage: 0
                 pay_per_token_config:
                   model: models/system.ai.databricks-claude-opus-5
+              - destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
+                name: system.ai.databricks-gpt-5-6-sol
+                traffic_percentage: 0
+                pay_per_token_config:
+                  model: models/system.ai.databricks-gpt-5-6-sol
         inference_table:
           parent: schemas/${var.catalog}.${var.lakercm_schema}
           table_name_prefix: lakercm_agent_llm
@@ -73,3 +84,16 @@ resources:
             - EXECUTE
       lifecycle:
         prevent_destroy: true
+
+targets:
+  # staging's blend is its own, in lakercm_staging; only the comment differs.
+  staging:
+    resources:
+      model_services:
+        agent_llm:
+          comment: "LakeRCM agent LLM (staging) — even 25% blend across four models; fails over to Claude Opus 5, then GPT-5.6 Sol."
+  prod:
+    resources:
+      model_services:
+        agent_llm:
+          comment: "LakeRCM agent LLM — even 25% blend across four models; fails over to Claude Opus 5, then GPT-5.6 Sol."

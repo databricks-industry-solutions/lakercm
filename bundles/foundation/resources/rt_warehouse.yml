@@ -1,5 +1,5 @@
 # =============================================================================
-# Reyden (Lakehouse//RT) SQL Warehouse for the interactive reads
+# Lakehouse//RT SQL Warehouse for the interactive reads
 # =============================================================================
 # Serves the latency-sensitive READ paths:
 #   - the reviewer app's analytics (reviewer_app/routes/analytics.py: the
@@ -7,7 +7,7 @@
 #     silver_reviews MVs, over the Statement Execution API);
 #   - the agent's analytics tools, which reach it through the Unity AI Gateway
 #     MCP service system.ai.dbsql with `_meta.warehouse_id` pinned to this id
-#     (agent_app/agent/tools.py > _reyden_sql).
+#     (agent_app/agent/tools.py > _rt_sql).
 #
 # Everything else stays on the standard warehouse in app_warehouse.yml:
 #   - Genie: Lakehouse//RT does not support it yet.

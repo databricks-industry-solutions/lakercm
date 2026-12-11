@@ -117,6 +117,11 @@ from config import settings  # noqa: E402
 from services.lakehouse_db import LakeRCMDatabase  # noqa: E402
 from services.remediation import remediate_document  # noqa: E402
 from services import review_proposals as rp  # noqa: E402
+from services import warehouse as _warehouse  # noqa: E402
+
+# A batch run with no request waiting: today's 85 s per statement and its own
+# app tag, instead of the app's 30 s.
+_warehouse.use_batch_deadline()
 
 workspace_client = WorkspaceClient()
 warehouse_id = os.environ.get("DATABRICKS_WAREHOUSE_ID") or settings.get_warehouse_id()

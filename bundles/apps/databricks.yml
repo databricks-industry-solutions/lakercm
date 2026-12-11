@@ -16,7 +16,7 @@
 bundle:
   name: lakercm-apps
   # No `engine:` pin: this deploys on the CLI's default direct engine, like the
-  # other bundles. It was pinned to terraform (42acce3) because direct-engine app
+  # other bundles. It was once pinned to terraform because direct-engine app
   # updates sent `forward_user_access_token` in the update mask and got a 400,
   # a CLI 1.14.1 regression that 1.15.0 fixed (databricks/cli#6510);
   # scripts/deploy_all.py requires 1.15.0 for this bundle. On CI the pin could
@@ -41,7 +41,7 @@ variables:
     lookup:
       warehouse: ${var.app_warehouse_name}
   rt_warehouse_id:
-    description: "ID of the bundle-managed Reyden (Lakehouse//RT) warehouse (resolved by name)"
+    description: "ID of the bundle-managed Lakehouse//RT warehouse (resolved by name)"
     lookup:
       warehouse: ${var.rt_warehouse_name}
   documents_pipeline_id:
@@ -52,6 +52,10 @@ variables:
     description: "ID of the analytics DLT pipeline (resolved by name). The reviewer app triggers it on review-submit / proposal-disposition so review analytics refresh event-driven, no cron."
     lookup:
       pipeline: ${var.analytics_pipeline_name}
+  documents_refresh_job_id:
+    description: "ID of lakercm-documents-refresh, the ingest job (resolved by name; the jobs bundle deploys first). The reviewer app runs it on upload and from its ingest poll. Its CAN_MANAGE_RUN is in the job's own permissions (jobs bundle), not an app resource."
+    lookup:
+      job: ${var.documents_refresh_job_name}
 
 sync:
   paths:
@@ -63,3 +67,129 @@ sync:
   # app resources' `config:` blocks).
   include:
     - ../../reviewer_app/frontend/dist/**
+
+# =============================================================================
+# Factory preview slots pv1, pv2, pv3 (this bundle only)
+# =============================================================================
+# A slot deploys a branch's two apps, lakercm-pvN and lakercm-agent-pvN, to the
+# dev workspace before the branch merges, so QA can test it there. Deploy one
+# with scripts/factory_preview.sh, never `bundle deploy -t pvN` by hand: the
+# entry point creates the slot's Lakebase branch and roles first, and sets the
+# values below that it can only know at deploy time (deploy_all.py refuses a
+# slot target).
+#
+# What a slot shares with dev, and what it owns:
+#   - dev's data plane, read only: dev's catalog and schema (from the dev GitHub
+#     Environment), warehouses, pipelines and the ingest job (looked up by dev's
+#     names; the slot apps' service principals get no permission to run them,
+#     and the slot reviewer refuses uploads and keeps its ingest poll off, by
+#     its app name and by ingest_poll_seconds "0"), Vector Search
+#     endpoint, KG registry and agent model services.
+#   - its own Lakebase branch projects/lakercm-dev/branches/pvN, a child of the
+#     branch dev's apps use, with its own endpoint. Both slot apps
+#     connect only to it, so the reviewer's alembic run and writes and the
+#     agent's checkpoints and store land on the slot's copy, never on dev's.
+#     The entry point sets lakebase_pg_host, lakebase_endpoint_id, the slot SPs'
+#     client ids and checkpoint_role_name (the agent's PGUSER: its own SP's role
+#     on the branch, never dev's checkpoint group) at deploy time.
+#   - its own MLflow experiment, /Shared/lakercm/slot-traces_pvN, linked to its own
+#     trace tables pvN_agent_traces_* in dev's schema. bundles/slots/mlflow
+#     declares it, outside this bundle, so `factory_preview destroy` keeps it
+#     factory_preview deploys it first and passes its id
+#     (mlflow_traces_experiment_id). Its own logged-model name (name_suffix).
+#   - its own bundle state: root_path is ~/.bundle/lakercm-apps/pvN for the
+#     deploying identity, and the local cache is .databricks/bundle/pvN.
+#
+# scripts/factory_preview.py drops every variable set here from the GitHub
+# Environment's values before it deploys (an environment variable beats a
+# target's), so these are the values a slot runs with.
+# scripts/tests/test_factory_preview.py pins the shared values to dev's
+# (bundles/_shared/targets.yml) and the slot ones to the slot.
+# =============================================================================
+targets:
+  pv1:
+    presets:
+      trigger_pause_status: PAUSED
+    workspace:
+      root_path: "~/.bundle/${bundle.name}/${bundle.target}"
+    variables:
+      name_suffix: "_pv1"
+      # Its own experiment and trace tables in dev's schema (bundles/slots/mlflow).
+      mlflow_experiment_path: "/Shared/lakercm/slot-traces"
+      prod_table_prefix: "pv1_agent_traces"
+      app_name: "lakercm-pv1"
+      agent_app_name: "lakercm-agent-pv1"
+      lakebase_project_id: "lakercm-dev"
+      lakebase_branch_id: "pv1"
+      kg_enabled: "true"
+      ontobricks_registry_schema: "ontobricks_registry_dev"
+      app_warehouse_name: "lakercm_sql_warehouse_dev"
+      rt_warehouse_name: "lakercm_rt_warehouse_dev"
+      vector_search_endpoint: "lakercm-policy-endpoint-dev"
+      medical_documents_pipeline_name: "lakercm-documents-pipeline-dev"
+      analytics_pipeline_name: "lakercm-analytics-pipeline-dev"
+      documents_refresh_job_name: "lakercm-documents-refresh_dev"
+      ingest_poll_seconds: "0"
+      agent_routing_enabled: "true"
+      agent_llm_endpoint_low: "${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-low"
+      agent_llm_endpoint_med: "${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-med"
+      agent_llm_endpoint_high: "${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-high"
+      schedule_pause_status: "PAUSED"
+
+  pv2:
+    presets:
+      trigger_pause_status: PAUSED
+    workspace:
+      root_path: "~/.bundle/${bundle.name}/${bundle.target}"
+    variables:
+      name_suffix: "_pv2"
+      # Its own experiment and trace tables in dev's schema (bundles/slots/mlflow).
+      mlflow_experiment_path: "/Shared/lakercm/slot-traces"
+      prod_table_prefix: "pv2_agent_traces"
+      app_name: "lakercm-pv2"
+      agent_app_name: "lakercm-agent-pv2"
+      lakebase_project_id: "lakercm-dev"
+      lakebase_branch_id: "pv2"
+      kg_enabled: "true"
+      ontobricks_registry_schema: "ontobricks_registry_dev"
+      app_warehouse_name: "lakercm_sql_warehouse_dev"
+      rt_warehouse_name: "lakercm_rt_warehouse_dev"
+      vector_search_endpoint: "lakercm-policy-endpoint-dev"
+      medical_documents_pipeline_name: "lakercm-documents-pipeline-dev"
+      analytics_pipeline_name: "lakercm-analytics-pipeline-dev"
+      documents_refresh_job_name: "lakercm-documents-refresh_dev"
+      ingest_poll_seconds: "0"
+      agent_routing_enabled: "true"
+      agent_llm_endpoint_low: "${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-low"
+      agent_llm_endpoint_med: "${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-med"
+      agent_llm_endpoint_high: "${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-high"
+      schedule_pause_status: "PAUSED"
+
+  pv3:
+    presets:
+      trigger_pause_status: PAUSED
+    workspace:
+      root_path: "~/.bundle/${bundle.name}/${bundle.target}"
+    variables:
+      name_suffix: "_pv3"
+      # Its own experiment and trace tables in dev's schema (bundles/slots/mlflow).
+      mlflow_experiment_path: "/Shared/lakercm/slot-traces"
+      prod_table_prefix: "pv3_agent_traces"
+      app_name: "lakercm-pv3"
+      agent_app_name: "lakercm-agent-pv3"
+      lakebase_project_id: "lakercm-dev"
+      lakebase_branch_id: "pv3"
+      kg_enabled: "true"
+      ontobricks_registry_schema: "ontobricks_registry_dev"
+      app_warehouse_name: "lakercm_sql_warehouse_dev"
+      rt_warehouse_name: "lakercm_rt_warehouse_dev"
+      vector_search_endpoint: "lakercm-policy-endpoint-dev"
+      medical_documents_pipeline_name: "lakercm-documents-pipeline-dev"
+      analytics_pipeline_name: "lakercm-analytics-pipeline-dev"
+      documents_refresh_job_name: "lakercm-documents-refresh_dev"
+      ingest_poll_seconds: "0"
+      agent_routing_enabled: "true"
+      agent_llm_endpoint_low: "${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-low"
+      agent_llm_endpoint_med: "${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-med"
+      agent_llm_endpoint_high: "${var.catalog}.${var.lakercm_schema}.lakercm-agent-llm-high"
+      schedule_pause_status: "PAUSED"

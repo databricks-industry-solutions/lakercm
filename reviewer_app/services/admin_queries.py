@@ -16,11 +16,19 @@ from services.lakehouse_db import LakeRCMDatabase
 
 logger = logging.getLogger(__name__)
 
+# The sessions view's `reason` when its lookup fails. The route's own wording
+# only: the exception (a Postgres or driver error, which can name a host, a
+# role or a SQL statement) goes to the server log with its traceback, never to
+# the response body, even on this admin-only route.
+SESSIONS_LOOKUP_FAILED_REASON = "session lookup failed; see the app logs"
 
-# Capture the most recent _safe_query failure so callers can surface the
-# real reason in their {available: false, reason: ...} responses instead of
-# generic "permission denied" messaging.
-_LAST_QUERY_ERROR: Dict[str, str] = {}
+
+def _run_query(
+    db: LakeRCMDatabase, sql: str, params: tuple = ()
+) -> List[Dict[str, Any]]:
+    """Run a read-only query and return its rows as dicts. Raises on error."""
+    rows = db._execute_query(sql, params)
+    return [dict(r) for r in rows] if rows else []
 
 
 def _safe_query(
@@ -28,19 +36,15 @@ def _safe_query(
 ) -> Optional[List[Dict[str, Any]]]:
     """Run a read-only query, return rows or None on error."""
     try:
-        rows = db._execute_query(sql, params)
-        return [dict(r) for r in rows] if rows else []
+        return _run_query(db, sql, params)
     except Exception as e:
         # Log at WARN once so admin queries that fail unexpectedly leave a
         # trace at default log level. Strip newlines from the SQL for the log.
+        # The exception text stays in the log: callers answer with their own
+        # fixed `reason`.
         sql_oneliner = " ".join(sql.split())[:120]
         logger.warning("admin query failed: %s | sql: %s", e, sql_oneliner)
-        _LAST_QUERY_ERROR["reason"] = f"{type(e).__name__}: {e}"[:200]
         return None
-
-
-def _last_error_reason(default: str) -> str:
-    return _LAST_QUERY_ERROR.pop("reason", default)
 
 
 def _scalar(db: LakeRCMDatabase, sql: str) -> Optional[Any]:
@@ -101,11 +105,19 @@ def get_sessions(db: LakeRCMDatabase, interesting: bool = True) -> Dict[str, Any
         + (_SESSIONS_INTERESTING_FILTER if interesting else "")
         + _SESSIONS_ORDER
     )
-    rows = _safe_query(db, sql)
-    if rows is None:
+    try:
+        rows = _run_query(db, sql)
+    except Exception:
+        # Unlike the optional views (pg_stat_statements, pg_stat_wal), a
+        # failure here is unexpected, so it is logged with the traceback.
+        logger.exception(
+            "admin sessions lookup failed (GET /api/admin/lakebase/sessions,"
+            " interesting=%s)",
+            interesting,
+        )
         return {
             "available": False,
-            "reason": _last_error_reason("permission denied"),
+            "reason": SESSIONS_LOOKUP_FAILED_REASON,
             "sessions": [],
         }
     out = []
