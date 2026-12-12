@@ -141,6 +141,10 @@ def _build_predict_fn(
             # comparability matters more here than matching prod's reasoning
             # depth, and reasoning adds latency/cost/variance to every rollout.
             use_responses_api=False,
+            # Same for the output cap and timeout: the baseline keeps the flat
+            # pre-D13 limits rather than following the per-tier ones.
+            max_tokens=2000,
+            llm_timeout_s=90,
         )
         lc_messages = [
             HumanMessage(content=m["content"]) for m in messages if m["role"] == "user"

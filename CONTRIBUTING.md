@@ -32,12 +32,11 @@ If you are contributing on behalf of an organization, you confirm that you have 
 - **One concern per pull request**, described in its body: what changed, why,
   and how you verified it.
 - **Keep CI green.** Lint, tests, the frontend build, pre-commit and
-  `bundle validate` run on every pull request, and again before every deploy
-  ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). A pull request
-  merges only once CI and the dependency audit pass.
+  `bundle validate` run on every pull request, and again before every deploy.
+  A pull request merges only once CI and the dependency audit pass.
 - **Test against a workspace** when a change affects what deploys: merge to
   `dev`, or run `./scripts/deploy.sh --target dev` against your own workspace
-  ([docs/local-dev-setup.md](docs/local-dev-setup.md)).
+  ([README](README.md#deploying)).
 
 Changes to authentication, grants, Lakebase migrations, the agent's system
 prompt, or a new third-party dependency need a security or subject-matter
@@ -48,7 +47,7 @@ reviewer as well as the path owner.
 - **No workspace-specific values.** Catalog names, service principal ids,
   hostnames and workspace URLs are required bundle variables with no default
   (`bundles/_shared/variables.yml`), supplied per target by an env file
-  ([`.env.example`](.env.example)) or a GitHub Environment.
+  ([`.env.example`](.env.example)) or CI variables.
 - **No credentials.** No tokens, passwords, keys or service-account files.
   `pre-commit` runs `detect-private-key`, and GitHub secret scanning blocks
   pushes that contain known secret formats.

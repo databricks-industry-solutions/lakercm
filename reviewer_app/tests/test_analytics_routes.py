@@ -17,6 +17,7 @@ import sys
 import types
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import MagicMock
 
 _REVIEWER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -118,6 +119,8 @@ class _FakeClient:
         wait_timeout=None,
         format=None,
         disposition=None,
+        on_wait_timeout=None,
+        query_tags=None,
     ):
         self.calls.append((statement, parameters))
         self.result_shapes.append((format, disposition))
@@ -126,6 +129,16 @@ class _FakeClient:
 
 class AnalyticsRoutesTest(unittest.TestCase):
     def setUp(self):
+        # Production submits with one bounded POST
+        # (services/warehouse._submit_statement); here the submit goes to the
+        # fake SDK, as before.
+        submit = mock.patch.object(
+            analytics.warehouse,
+            "_submit_statement",
+            lambda ws, _timeout, **kw: ws.statement_execution.execute_statement(**kw),
+        )
+        submit.start()
+        self.addCleanup(submit.stop)
         analytics._reviewers_cache["ts"] = 0.0
         analytics._reviewers_cache["values"] = []
         self._orig_resolve = analytics.resolve_user_identity
@@ -140,7 +153,7 @@ class AnalyticsRoutesTest(unittest.TestCase):
     # ── result disposition (Lakehouse//RT regression) ──────────────────────
 
     def test_every_query_pins_an_inline_json_result(self):
-        """The analytics reads run on the Reyden (Lakehouse//RT) warehouse,
+        """The analytics reads run on the Lakehouse//RT warehouse,
         which defaults to an Arrow attachment. The shape must be pinned, not
         inherited from the warehouse."""
         client = _FakeClient([_response(["verdict"], [["correct"]])])

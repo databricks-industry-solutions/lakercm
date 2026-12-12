@@ -1,0 +1,22 @@
+# The Denial Trends demo's schema, dev only. Made by hand on 2026-11-04;
+# the adopt pass binds it by name before the deploy, so nothing is recreated.
+# Its two objects are plain UC objects, not DAB resource types, so the
+# seed_denials_demo post step makes them, after seed_reference_data (the
+# generator reads ref_cpt_hcpcs and ref_carc): claim_outcomes from the
+# deterministic generator in scripts/denials_demo.py and the denial_metrics
+# metric view, each CREATE ... IF NOT EXISTS, so a deploy never replaces them.
+#
+# The demos bundle's space, dashboard and alert read these, which is why the
+# schema lives here and not there: on a new workspace the Genie API refuses a
+# space whose tables don't exist yet.
+#
+# No grants: block. Nothing is granted on the schema or its tables directly
+# today, and DAB grants are authoritative.
+targets:
+  dev:
+    resources:
+      schemas:
+        denials_demo:
+          name: lakercm_denials_demo
+          catalog_name: ${var.catalog}
+          comment: "SYNTHETIC demo: seeded 835-style denial feed with one planted shift, for the LakeRCM denial-trend demo. Not real data."

@@ -437,6 +437,21 @@ function KnowledgeGraphPanel({ documentId, onOpenDocument, onHighlightNode }) {
   const kinds = EDGE_ORDER.filter((k) => spokes.some((s) => s.edge === k))
   const hubType = prettyType(data?.node_type)
 
+  // The hub's file name, shortened the way the list is: drop what it shares with
+  // the documents it links to. A fixed-length tail turned
+  // "synthetic-20260930-0002-prior-authorization.pdf" into "…authorization.pdf",
+  // losing the one part that says which document this is.
+  const hubName = useMemo(() => {
+    const node = data?.node || ''
+    const names = Object.values(data?.linked || {}).flatMap((e) =>
+      (e.documents || []).map((d) => d.name)
+    )
+    const prefix = sharedPrefix([node, ...names])
+    return prefix && node.startsWith(prefix)
+      ? `…${node.slice(prefix.length)}`
+      : tailName(node, 20)
+  }, [data])
+
   return (
     <div className="kg-panel">
       {state === 'loading' && (
@@ -510,7 +525,7 @@ function KnowledgeGraphPanel({ documentId, onOpenDocument, onHighlightNode }) {
                   diagram is about was the only one without a label. */}
               <div className="kg-hub" style={at(ring.cx, ring.cy)} title={data?.node}>
                 <span className="kg-hub-type">{hubType || 'This document'}</span>
-                <span className="kg-hub-name">{tailName(data?.node, 20)}</span>
+                <span className="kg-hub-name">{hubName}</span>
               </div>
 
               {spokes.map((s, i) => (

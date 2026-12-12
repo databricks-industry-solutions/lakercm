@@ -1,0 +1,5 @@
+{
+  "about": "The exact bytes /api/copilotkit sends when the agent answers a run with 503 (routes/chat.py _relay_error_frame). reviewer_app/tests/test_agent_relay_error_text.py checks that the relay sends them; src/api/chatApi.test.jsx feeds them to the real @ag-ui/client HttpAgent. The frame ends in a blank line, which a file of raw bytes would lose to the end-of-file-fixer hook, so it is a JSON string here.",
+  "status": 503,
+  "frame": "data: {\"type\": \"RUN_ERROR\", \"message\": \"The assistant could not be reached. See the app logs.\", \"code\": \"agent_http_503\"}\n\n"
+}

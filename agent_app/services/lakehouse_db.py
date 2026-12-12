@@ -15,6 +15,7 @@ singletons — producing ``PoolClosed`` errors on ``store.aput()`` and
 ``saver.delete_thread()`` after ~45 min of uptime.
 """
 
+import asyncio
 import os
 import logging
 import time
@@ -68,8 +69,15 @@ def _set_pool_stats(span, pool: Any, prefix: str) -> None:
 
 
 @contextmanager
-def lakebase_operation_span(name: str, span_type: str = "RETRIEVER", **attrs):
-    """Create a child-only MLflow span for Lakebase operations without SQL text."""
+def lakebase_operation_span(name: str, span_type: str = "UNKNOWN", **attrs):
+    """Create a child-only MLflow span for Lakebase operations without SQL text.
+
+    Never RETRIEVER: RetrievalGroundedness judges every top-level
+    RETRIEVER span, so an output-less Lakebase read typed RETRIEVER was a
+    "retrieved context is empty" verdict of "no" on every traced read. Never
+    TOOL either: tool_call_budget and the observability dashboard count TOOL
+    spans as tool calls.
+    """
     started = time.monotonic()
     with trace_if_active(name, span_type=span_type) as span:
         for key, value in attrs.items():
@@ -97,8 +105,9 @@ class AgentLakehouseDB:
         self._connection_pool: Optional[ConnectionPool] = None
         # Parallel async pool for LangGraph's AsyncPostgresSaver
         # (AG-UI invokes the graph via async methods; the sync
-        # PostgresSaver does not implement aget_tuple). Same conninfo
-        # callable so credential rotation behaves identically.
+        # PostgresSaver does not implement aget_tuple). Same credential
+        # minting (_fresh_conninfo, run in a thread for this pool) so
+        # credential rotation behaves identically.
         self._async_connection_pool: Optional[AsyncConnectionPool] = None
 
         logger.info("Initializing LakeRCM agent Lakebase connection...")
@@ -156,6 +165,18 @@ class AgentLakehouseDB:
             application_name=os.getenv("PGAPPNAME", "lakercm-agent"),
         )
 
+    async def _fresh_conninfo_async(self) -> str:
+        """_fresh_conninfo for the async pool, minted off the event loop.
+
+        AsyncConnectionPool calls a sync conninfo callable directly on the
+        event loop, and minting the credential is a blocking SDK network call.
+        Every new async connection stalled every coroutine for that long, and
+        no asyncio deadline could cut it short: the startup init's 45s
+        wait_for only fires once the loop is free again. In a worker thread the
+        loop keeps running, and a deadline that passes abandons the wait.
+        """
+        return await asyncio.to_thread(self._fresh_conninfo)
+
     def _create_connection_pool(self):
         """Build the long-lived pool. Called exactly once per process under normal operation."""
         if self._connection_pool is not None:
@@ -204,10 +225,11 @@ class AgentLakehouseDB:
         # Open a child span only when an agent_turn / agent_turn_agui is
         # already in flight. Boot-time probes / lazy initializers without a
         # parent yield None and produce no MLflow output — see
-        # services/tracing.py for the rationale.
+        # services/tracing.py for the rationale. UNKNOWN, like every other
+        # Lakebase span: a read isn't a retrieval (see above).
         with lakebase_operation_span(
             "lakebase.execute_query",
-            span_type="RETRIEVER",
+            span_type="UNKNOWN",
             **{
                 "db.system": "postgresql",
                 "db.name": os.getenv("PGDATABASE", "databricks_postgres"),
@@ -219,6 +241,26 @@ class AgentLakehouseDB:
                 _set_pool_stats(span, self._connection_pool, "db.client.pool.before")
 
             return self._execute_query_inner(query, params, fetch, span=span)
+
+    def execute_query_untraced(
+        self, query: str, params: Optional[tuple] = None
+    ) -> List[Dict[str, Any]]:
+        """execute_query without its `lakebase.execute_query` child span.
+
+        search_payer_policy's retrieve_payer_policy, itself the RETRIEVER span,
+        reads through this so a policy lookup stays one span with its
+        documents. The child span used to be typed RETRIEVER and would have
+        nested a second, output-less retriever under it. It is typed UNKNOWN,
+        but the lookup still needs no child. Same retries.
+        """
+        if not self._connection_pool:
+            self._create_connection_pool()
+        if not self._connection_pool:
+            raise RuntimeError(
+                "Database connection not initialized. "
+                "Ensure Lakebase endpoint is bound to this app's SP."
+            )
+        return self._execute_query_inner(query, params, True, span=None)
 
     def _execute_query_inner(
         self, query: str, params: Optional[tuple], fetch: bool, span=None
@@ -411,7 +453,8 @@ class AgentLakehouseDB:
                 await conn.set_autocommit(True)
 
             self._async_connection_pool = AsyncConnectionPool(
-                conninfo=self._fresh_conninfo,
+                # Async, so the credential is minted in a thread, not on the loop.
+                conninfo=self._fresh_conninfo_async,
                 min_size=1,
                 max_size=4,
                 max_lifetime=CONNECTION_MAX_LIFETIME_SECONDS,

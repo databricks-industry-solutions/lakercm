@@ -189,6 +189,73 @@
   40% { transform: scale(1.2); opacity: 1; }
 }
 
+/* Error bubbles. The bar marks the whole bubble, so it still reads as
+   failed when the reader has scrolled to the middle; the text keeps its full
+   contrast (no dimming, no strikethrough). It's drawn in the list's padding,
+   left of the avatar, so the row's avatar and text line up with the rows
+   around it (a border or padding on the row would push them 15px right). */
+.msg--error {
+  position: relative;
+}
+
+.msg--error::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -0.75rem;
+  width: 3px;
+  background: var(--error-500);
+}
+
+/* "Incomplete answer": icon and text, never color alone. --warning-fg on
+   --warning-bg is 6.42:1 in light and 12.18:1 in dark (design-system.css). */
+.msg__incomplete-tag {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0.15rem 0 0.5rem;
+  padding: 0.15rem 0.5rem;
+  border: 1px solid var(--warning-border);
+  border-radius: 4px;
+  background: var(--warning-bg);
+  color: var(--warning-fg);
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.msg__incomplete-tag svg {
+  flex-shrink: 0;
+}
+
+/* The error under a kept partial answer: its own block, after the markdown. */
+.msg__error-notice {
+  margin: 0.75rem 0 0;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border);
+  color: var(--text-primary);
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* A polite live region: read, never seen. Each chat surface's error region
+   and each bubble's Copy status. */
+.msg-live-region {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* Retry button — shown only on error messages */
 .msg__retry {
   margin-top: 0.6rem;
@@ -216,6 +283,9 @@
 
 /* Action row — copy / thumbs-up / thumbs-down (always visible after stream completes) */
 .msg__actions {
+  /* Holds the row's absolutely positioned Copy status inside the
+     message scroller, so it scrolls with its bubble. */
+  position: relative;
   display: flex;
   gap: 0.25rem;
   margin-top: 0.6rem;

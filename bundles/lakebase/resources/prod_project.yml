@@ -1,0 +1,49 @@
+# =============================================================================
+# The prod target's own Lakebase project
+# =============================================================================
+# Like dev's (dev_project.yml), this one is born here on the direct engine, so
+# there is no bind and none of the incomplete-state REPLACE hazard lakebase.yml
+# describes.
+#
+# Declared under `targets.prod` only. The project gets a default branch
+# `production` with a read-write endpoint `primary`; bundles/_shared/targets.yml
+# points the prod target at them (lakebase_project_id / lakebase_branch_id), and
+# the post-steps register the Postgres roles there (scripts/add_lakebase_roles.py).
+#
+# Settings:
+#   pg_version 17         Lakehouse Sync (the change data feed the analytics
+#                         pipeline reads) requires Postgres 17. Immutable:
+#                         changing it, or project_id, replaces the project.
+#   1-1 CU, 2-hour suspend
+#   7-day history         the point-in-time recovery window.
+#
+# default_endpoint_settings seeds only computes created after it changes; the
+# live `primary` endpoint keeps its own copy. Change both: this file, and the
+# endpoint with `databricks postgres update-endpoint
+# projects/lakercm/branches/production/endpoints/primary spec.suspension`.
+#
+# Never `bundle destroy` this bundle for prod: the project holds the reviewer
+# verdicts and the agent's checkpoints. A destroyed project is soft-deleted and
+# its id stays taken for the retention window (purge_on_delete is off).
+# lifecycle.prevent_destroy is set, but on the direct engine it is advisory
+# (databricks/cli#4872); read the plan.
+# =============================================================================
+
+targets:
+  prod:
+    resources:
+      postgres_projects:
+        lakercm_prod:
+          project_id: lakercm
+          display_name: "LakeRCM Database"
+          pg_version: 17
+          history_retention_duration: 604800s
+          default_endpoint_settings:
+            autoscaling_limit_min_cu: 1
+            autoscaling_limit_max_cu: 1
+            suspend_timeout_duration: 7200s
+          permissions:
+            - level: CAN_MANAGE
+              user_name: ${var.user_email}
+          lifecycle:
+            prevent_destroy: true

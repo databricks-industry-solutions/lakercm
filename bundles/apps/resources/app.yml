@@ -12,8 +12,9 @@
 # a raw `databricks apps deploy` DROPS this config — pod rolls must go through
 # `databricks bundle run` (scripts/deploy_all.py does).
 #
-# The minimal static reviewer_app/app.yaml keeps only the on-behalf-of-user
-# authorization block (not expressible in bundle config) + a fallback command.
+# The minimal static reviewer_app/app.yaml keeps only a fallback command. A
+# feature that calls an API as the signed-in user adds that API's scope to
+# `user_api_scopes` on this resource.
 # =============================================================================
 
 resources:
@@ -67,13 +68,13 @@ resources:
             value: ${var.lakebase_pg_host}
           - name: ENDPOINT_NAME
             value: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch_id}/endpoints/${var.lakebase_endpoint_id}"
-          # The analytics routes read the Reyden (Lakehouse//RT) warehouse; the
+          # The analytics routes read the Lakehouse//RT warehouse; the
           # reviewer app runs no SQL that needs a writable one.
           # Without these two the KG panel is DARK: reviewer_app/config.py reads
           # them from the environment, so an unset LAKERCM_KG_ENABLED leaves
           # kg_enabled False in the running pod and /api/kg reports unavailable.
-          # This is exactly how #88's agent-side KG tool shipped with no way to
-          # tell from outside. kg_enabled is "false" by default and "true" only
+          # This is how the agent-side KG tool shipped with no way to tell from
+          # outside. kg_enabled is "false" by default and "true" only
           # on dev, which is correct -- the ontobricks bundle is dev-only.
           - name: LAKERCM_KG_ENABLED
             value: ${var.kg_enabled}
@@ -90,6 +91,14 @@ resources:
           # covers document ingestion). No cron.
           - name: ANALYTICS_PIPELINE_ID
             value: ${var.analytics_pipeline_id}
+          # The ingest job. An upload runs it, and so does the ingest poll
+          # for files dropped straight into documents_input, every
+          # INGEST_POLL_SECONDS (0 = off; always off on a preview slot). The SP's
+          # CAN_MANAGE_RUN is in the job's own permissions (jobs bundle).
+          - name: DOCUMENTS_REFRESH_JOB_ID
+            value: ${var.documents_refresh_job_id}
+          - name: INGEST_POLL_SECONDS
+            value: ${var.ingest_poll_seconds}
           - name: LLM_ENDPOINT
             value_from: llm-endpoint
           - name: TRANSCRIPTION_ENDPOINT
@@ -98,6 +107,11 @@ resources:
             value: "fm"
           - name: LAKERCM_AGENT_APP_NAME
             value: ${var.agent_app_name}
+          # The agent app's tier-high model-call timeout (it reads the same
+          # variable as LLM_TIMEOUT_HIGH). The relays to the agent read for this
+          # plus 30 s, so a silent reasoning stretch ends at the agent.
+          - name: AGENT_LLM_TIMEOUT_HIGH
+            value: ${var.agent_llm_timeout_high}
           - name: AUTO_VERDICT_THRESHOLD
             value: ${var.auto_verdict_threshold}
           # Read-only: /api/me resolves this name to an experiment id (via the
@@ -121,6 +135,28 @@ resources:
           - name: CHECKPOINT_ROLE_NAME
             value: ${var.checkpoint_role_name}
 
+          # ── The agent's payer-policy corpus ──────────────────────
+          # The reviewer's boot embeds the policies into public.policy_chunks
+          # (services/policy_corpus.py) with the model the agent embeds its
+          # queries with. The resource below grants the reviewer SP CAN_QUERY on
+          # it, and the materializer reads the name from that resource.
+          - name: LAKERCM_EMBEDDING_ENDPOINT
+            value_from: embedding-endpoint
+          # Whoever deployed this bundle: CD's deployer SP (its application id)
+          # on dev, staging and prod, which then runs the strict post-apps seed
+          # as itself (scripts/_deploy_lib.py seed_policy_corpus). Migration
+          # 000039 and every boot grant it DML on policy_chunks. Ignored on a
+          # preview slot, which has no post-deploy seed.
+          - name: DEPLOYER_SP_CLIENT_ID
+            value: ${workspace.current_user.userName}
+
+          # ── Preview-only warehouse fault switch (default "none" = off) ────
+          # Honored only on lakercm-pv1..pv3, by the platform-set
+          # DATABRICKS_APP_NAME, which this block must never set; ignored on
+          # dev, staging and prod. See reviewer_app/services/preview_warehouse_fault.py.
+          - name: LAKERCM_PREVIEW_WAREHOUSE_FAULT
+            value: ${var.reviewer_preview_fault}
+
       # Typed app resources: value_from sources above + native SP grants
       # (additive — the SPs already hold these via foundation/mlflow bundles).
       resources:
@@ -135,6 +171,14 @@ resources:
         - name: transcription-endpoint
           serving_endpoint:
             name: ${var.transcription_endpoint}
+            permission: CAN_QUERY
+        # The policy corpus's embeddings. A literal, not a variable:
+        # it must be the model the agent embeds queries with (agent_app/services/
+        # embeddings.py), or the agent's `embedding_model =` filter finds no
+        # rows. reviewer_app/tests/test_policy_corpus_wiring.py pins the two.
+        - name: embedding-endpoint
+          serving_endpoint:
+            name: databricks-gte-large-en
             permission: CAN_QUERY
 
       permissions:

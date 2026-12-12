@@ -1,0 +1,39 @@
+# =============================================================================
+# LakeRCM — Denials & Root Cause Genie bundle
+# =============================================================================
+# Deploys the "LakeRCM Denials & Root Cause" Genie space as a native DAB
+# `genie_spaces` resource over the denials RCA reader objects: the views,
+# metric views and trusted functions that the pipelines bundle's
+# layer:create_denials_rca_layer step creates and grants.
+#
+# REQUIRES Databricks CLI >= 1.3.0: genie_spaces is a direct-deployment-engine
+# resource, so this bundle pins `engine: direct`, as bundles/genie does.
+#
+# Space content is NOT authored here: scripts/denials_rca_space_content.py is
+# the source of truth, and the `genie_render` pre-step
+# (scripts/render_genie_space.py, via scripts/genie_space_registry.py)
+# materializes it to denials_rca.geniespace.json (gitignored) for the
+# resource's file_path. genie_sources holds the deploy back with an UNMET line
+# if a source is missing, and genie_verify checks the live space after it.
+#
+# `bundle destroy` TRASHES the space (conversation + eval-run history);
+# `bundle deployment unbind` is the safe detach.
+# =============================================================================
+
+bundle:
+  name: lakercm-denials-rca
+  engine: direct
+
+include:
+  - ../_shared/variables.yml
+  - ../_shared/targets.yml
+  - resources/*.yml
+
+variables:
+  # Declared locally (not in _shared) because the CLI eagerly resolves every
+  # declared lookup; only bundles that consume the warehouse carry it. The
+  # same name as bundles/genie's, so CI's validate job already primes it.
+  genie_warehouse_id:
+    description: "ID of the bundle-managed app SQL warehouse (resolved by name)"
+    lookup:
+      warehouse: ${var.app_warehouse_name}

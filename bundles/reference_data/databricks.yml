@@ -1,12 +1,19 @@
 # =============================================================================
 # LakeRCM — Reference-data bundle
 # =============================================================================
-# Synthetic healthcare code-set reference tables (ref_icd10_cm, ref_cpt_hcpcs)
-# that the code-grounding silver step (silver_validate_codes) validates
-# extracted diagnosis/procedure codes against.
+# Healthcare reference tables: the code sets the code-grounding silver step
+# (silver_validate_codes) validates extracted diagnosis/procedure codes
+# against, the denial-reason rules and the payer-policy corpus.
+#   ref_icd10_cm      real ICD-10-CM codes (public domain, CMS/NCHS)
+#   ref_cpt_hcpcs     CPT/HCPCS codes with descriptions paraphrased for this
+#                     demo, not the AMA's CPT descriptors
+#   ref_carc          real CARC numbers with paraphrased descriptions
+#   ref_payer_policy  an invented payer-policy corpus for fictional payers
+# scripts/seed_reference_data.py documents each source.
 #
-# Like the lakebase bundle, this deploys ZERO terraform resources: reference
-# tables are plain UC Delta tables, not a DAB resource type. Its real job is
+# Its only bundle resource is the Denial Trends demo's schema, on dev only
+# (resources/denials_demo_schema.yml): reference tables are plain UC Delta
+# tables, not a DAB resource type. Its real job is
 # the RUNTIME seed step the deploy orchestrator runs as a post-deploy hook
 # (scripts/deploy_all.py -> bundle_registry: reference_data.post += seed_reference_data),
 # which shells out to scripts/seed_reference_data.py (idempotent CREATE OR

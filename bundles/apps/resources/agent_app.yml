@@ -9,7 +9,7 @@
 # resources/app.yml header for the spike evidence). Pod rolls go through
 # `databricks bundle run lakercm_agent_app`; a raw `databricks apps
 # deploy` would DROP this config. The minimal static agent_app/app.yaml keeps
-# only the on-behalf-of-user authorization block + a fallback command.
+# only a fallback command.
 # =============================================================================
 
 resources:
@@ -21,8 +21,8 @@ resources:
       # OPT-IN telemetry: empty list (default) = OFF, deploys clean on a fresh
       # workspace. Set agent_telemetry_export_destinations to enable. NOTE:
       # agent_app_otel_spans carries LLM I/O (claim text) and MUST be granted
-      # identically to the restricted agent_traces_otel_* tables — see
-      # docs/local-dev-setup.md. See bundles/_shared/variables.yml.
+      # identically to the restricted agent_traces_otel_* tables, never more
+      # broadly. See bundles/_shared/variables.yml.
       telemetry_export_destinations: ${var.agent_telemetry_export_destinations}
 
       config:
@@ -77,8 +77,10 @@ resources:
             value: ${var.lakercm_schema}
           - name: PGHOST
             value: ${var.lakebase_pg_host}
+          # The tag is empty except on staging, where it names the deploy run
+          # (variables.yml agent_pg_appname_tag).
           - name: PGAPPNAME
-            value: ${var.agent_app_name}
+            value: ${var.agent_app_name}${var.agent_pg_appname_tag}
           - name: ENDPOINT_NAME
             value: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch_id}/endpoints/${var.lakebase_endpoint_id}"
           - name: PIPELINE_ID
@@ -110,7 +112,7 @@ resources:
           # (via the fast LLM_CLASSIFIER_ENDPOINT on /serving-endpoints) and
           # pinned to a tier; Phase 1 varies only effort on the blend, Phase 2
           # also switches to the per-tier model services (LLM_ENDPOINT_LOW/MED/HIGH)
-          # once applied. See docs/complexity-tiered-model-routing.md.
+          # once applied. See agent_app/agent/routing.py.
           # Without these two the tool is DARK: config.py reads them from the
           # environment, so an unset LAKERCM_KG_ENABLED leaves kg_enabled False
           # in the running pod and get_all_tools() never registers the traversal
@@ -150,21 +152,46 @@ resources:
             value: ${var.agent_effort_med}
           - name: LLM_EFFORT_HIGH
             value: ${var.agent_effort_high}
+          # Per-tier output cap and per-read timeout for the agent's model
+          # calls (routing.tier_llm_limits). Reasoning shares the cap on the
+          # responses API, so high effort gets the largest.
+          - name: LLM_MAX_TOKENS_LOW
+            value: ${var.agent_max_tokens_low}
+          - name: LLM_MAX_TOKENS_MED
+            value: ${var.agent_max_tokens_med}
+          - name: LLM_MAX_TOKENS_HIGH
+            value: ${var.agent_max_tokens_high}
+          - name: LLM_TIMEOUT_LOW
+            value: ${var.agent_llm_timeout_low}
+          - name: LLM_TIMEOUT_MED
+            value: ${var.agent_llm_timeout_med}
+          - name: LLM_TIMEOUT_HIGH
+            value: ${var.agent_llm_timeout_high}
           - name: LAKERCM_GEPA_REFLECTION_MODEL
             value_from: gepa-endpoint
 
-          # MLFLOW_EXPERIMENT_ID is resolved at runtime by the agent
-          # (mlflow.get_experiment_by_name) so we don't bake the ID in here —
-          # there is also no `experiment` lookup-variable type to resolve it
-          # cross-bundle (the experiment lives in the mlflow bundle).
+          # The live-traces experiment, linked to Unity Catalog. There's
+          # no `experiment` lookup-variable type, so the deploy resolves its id
+          # once the mlflow bundle (CD) or bundles/slots/mlflow (a slot) has
+          # created it, and passes it as mlflow_traces_experiment_id. The agent
+          # sets it by id and never creates an experiment; the name is the
+          # fallback and what the reviewer's deep links use.
+          - name: MLFLOW_EXPERIMENT_ID
+            value: ${var.mlflow_traces_experiment_id}
+          # The agent no longer registers the production scorers at boot
+          # the monitoring job runs as whoever registered a
+          # scorer first, which must be the CD deployer SP, never an app SP
+          # (a slot's is deleted with the slot). CD registers them.
+          - name: LAKERCM_SKIP_SCORER_REGISTRATION
+            value: "true"
           - name: MLFLOW_EXPERIMENT_NAME
             value: ${var.mlflow_experiment_path}${var.name_suffix}
           # MLflow tracing stays on the standard warehouse: its backend runs
           # DDL and writes on the warehouse it is given.
           - name: MLFLOW_TRACING_SQL_WAREHOUSE_ID
             value_from: sql-warehouse
-          # The analytics tools (agent/tools.py > _reyden_sql) pin every call
-          # to the Reyden warehouse through the system.ai.dbsql MCP service's
+          # The analytics tools (agent/tools.py > _rt_sql) pin every call
+          # to the RT warehouse through the system.ai.dbsql MCP service's
           # `_meta.warehouse_id`; point lookups stay on Lakebase.
           - name: DBSQL_MCP_WAREHOUSE_ID
             value_from: rt-warehouse
@@ -172,6 +199,13 @@ resources:
             value: "lakercm_agent${var.name_suffix}"
           - name: LAKERCM_EVAL_DATASET
             value: ${var.agent_eval_dataset}
+
+          # ── Preview-only fault switch (default "none" = off) ──────────────
+          # Honored only on lakercm-agent-pv1..pv3, by the platform-set
+          # DATABRICKS_APP_NAME, which this block must never set; ignored on
+          # dev and prod. See agent_app/services/preview_fault.py.
+          - name: LAKERCM_PREVIEW_FAULT
+            value: ${var.agent_preview_fault}
 
           # ── SP UUIDs (consumed by alembic migrations at import time) ──────
           - name: AGENT_SP_CLIENT_ID
@@ -208,6 +242,58 @@ resources:
           serving_endpoint:
             name: ${var.agent_classifier_endpoint}
             permission: CAN_QUERY
+        # The live-traces experiment and its 4 Unity Catalog tables. App
+        # resources, so each apps deploy grants them to whichever SP the app
+        # has then: a preview slot's app (and its SP) is replaced on every
+        # destroy, while its experiment and tables are kept. Writers and
+        # readers both need MODIFY and SELECT on each table, granted
+        # explicitly (ALL_PRIVILEGES isn't enough; trace-unity-catalog docs).
+        # The tables exist before this deploys: the experiment's create links
+        # them, and its bundle deploys first.
+        - name: traces-experiment
+          experiment:
+            experiment_id: ${var.mlflow_traces_experiment_id}
+            permission: CAN_EDIT
+        - name: traces-spans-select
+          uc_securable:
+            securable_full_name: ${var.catalog}.${var.lakercm_schema}.${var.prod_table_prefix}_otel_spans
+            securable_type: TABLE
+            permission: SELECT
+        - name: traces-spans-modify
+          uc_securable:
+            securable_full_name: ${var.catalog}.${var.lakercm_schema}.${var.prod_table_prefix}_otel_spans
+            securable_type: TABLE
+            permission: MODIFY
+        - name: traces-logs-select
+          uc_securable:
+            securable_full_name: ${var.catalog}.${var.lakercm_schema}.${var.prod_table_prefix}_otel_logs
+            securable_type: TABLE
+            permission: SELECT
+        - name: traces-logs-modify
+          uc_securable:
+            securable_full_name: ${var.catalog}.${var.lakercm_schema}.${var.prod_table_prefix}_otel_logs
+            securable_type: TABLE
+            permission: MODIFY
+        - name: traces-metrics-select
+          uc_securable:
+            securable_full_name: ${var.catalog}.${var.lakercm_schema}.${var.prod_table_prefix}_otel_metrics
+            securable_type: TABLE
+            permission: SELECT
+        - name: traces-metrics-modify
+          uc_securable:
+            securable_full_name: ${var.catalog}.${var.lakercm_schema}.${var.prod_table_prefix}_otel_metrics
+            securable_type: TABLE
+            permission: MODIFY
+        - name: traces-annotations-select
+          uc_securable:
+            securable_full_name: ${var.catalog}.${var.lakercm_schema}.${var.prod_table_prefix}_otel_annotations
+            securable_type: TABLE
+            permission: SELECT
+        - name: traces-annotations-modify
+          uc_securable:
+            securable_full_name: ${var.catalog}.${var.lakercm_schema}.${var.prod_table_prefix}_otel_annotations
+            securable_type: TABLE
+            permission: MODIFY
 
       permissions:
         - level: CAN_MANAGE

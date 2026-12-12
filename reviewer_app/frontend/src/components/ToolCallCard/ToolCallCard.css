@@ -48,6 +48,17 @@
   color: oklch(0.62 0.15 145);
 }
 
+/* In flight when its turn failed: neutral, neither done (green) nor error red. */
+.tool-card--stopped .tool-card__indicator,
+.tool-card__state {
+  color: var(--text-secondary);
+}
+
+.tool-card__state {
+  font-size: 0.72rem;
+  font-weight: 500;
+}
+
 .tool-card__spinner {
   width: 12px;
   height: 12px;

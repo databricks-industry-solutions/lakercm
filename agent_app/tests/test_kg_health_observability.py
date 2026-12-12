@@ -1,6 +1,6 @@
 """/health must say whether the KG traversal tool is actually live in this pod.
 
-PR #88 shipped traverse_claims_graph and it was DARK: config.py reads
+An earlier release shipped traverse_claims_graph and it was DARK: config.py reads
 LAKERCM_KG_ENABLED / LAKERCM_KG_SCHEMA from the environment, and the apps bundle
 never set them, so kg_enabled stayed False in the running pod and the tool was
 never registered. Nothing said so. The only way to tell was to coax the model into
@@ -84,7 +84,7 @@ class TestKgBootRecord(unittest.TestCase):
 
     def test_every_outcome_is_distinguishable(self):
         # Three reasons, not a bare boolean: flag off, schema missing, and ok.
-        # Collapsing them is what made #88 invisible.
+        # Collapsing them is what made the tool invisible.
         block = TOOLS_SRC.split("_KG_BOOT.update(", 1)[1][:900]
         self.assertIn("LAKERCM_KG_ENABLED", block)
         self.assertIn("LAKERCM_KG_SCHEMA", block)

@@ -1,0 +1,106 @@
+{
+ "info": {
+  "trace_id": "tr-f7f792d0dc5cf7364818e9a6036d6e40",
+  "trace_location": {
+   "type": "MLFLOW_EXPERIMENT",
+   "mlflow_experiment": {
+    "experiment_id": "0"
+   }
+  },
+  "request_time": "2026-12-08T23:39:05.779Z",
+  "state": "OK",
+  "trace_metadata": {
+   "mlflow.trace_schema.version": "4"
+  },
+  "tags": {},
+  "execution_duration_ms": 6491
+ },
+ "data": {
+  "spans": [
+   {
+    "trace_id": "9/eS0Nxc9zZIGOmmA21uQA==",
+    "span_id": "a7IvqacLMx4=",
+    "parent_span_id": null,
+    "name": "agent_turn",
+    "kind": "SPAN_KIND_INTERNAL",
+    "start_time_unix_nano": 1796773145779319612,
+    "end_time_unix_nano": 1796773152270566530,
+    "events": [],
+    "status": {
+     "code": "STATUS_CODE_OK",
+     "message": ""
+    },
+    "attributes": {
+     "mlflow.traceRequestId": "\"tr-f7f792d0dc5cf7364818e9a6036d6e40\"",
+     "mlflow.spanType": "\"CHAIN\"",
+     "mlflow.spanInputs": "\"{\\\"messages\\\": [{\\\"role\\\": \\\"user\\\", \\\"content\\\": \\\"In the document synthetic-1796756012-0004-denial.pdf, what does the letter say about the deadline for filing an appeal? Quote the exact sentence from the document and give its page.\\\"}]}\"",
+     "mlflow.spanOutputs": "\"{\\\"messages\\\": [{\\\"role\\\": \\\"assistant\\\", \\\"content\\\": \\\"## Appeal Deadline \\\\u2014 synthetic-1796756012-0004-denial.pdf\\\\n\\\\nThe letter states the appeal deadline on **page 1** (Silver Harbor denial notice, CARC 55):\\\\n\\\\n> \\\\\\\"A written appeal must be submitted within 180 days of the date you receive this notice.\\\\\\\"\\\\n\\\\n**Context:** The appeal can be filed by Nicole Hayden, or by Dr. Kevin Parker (Wilson Cardiology Group) on her behalf, and must be sent to Silver Harbor, Appeals Department, 51125 Daniels Crossing, Contrerasborough, NJ 07503.\\\"}]}\""
+    },
+    "links": []
+   },
+   {
+    "trace_id": "9/eS0Nxc9zZIGOmmA21uQA==",
+    "span_id": "3py0ZJif9uk=",
+    "parent_span_id": "a7IvqacLMx4=",
+    "name": "ChatOpenAI",
+    "kind": "SPAN_KIND_INTERNAL",
+    "start_time_unix_nano": 1796773145794965008,
+    "end_time_unix_nano": 1796773147962770112,
+    "events": [],
+    "status": {
+     "code": "STATUS_CODE_OK",
+     "message": ""
+    },
+    "attributes": {
+     "mlflow.traceRequestId": "\"tr-f7f792d0dc5cf7364818e9a6036d6e40\"",
+     "mlflow.spanType": "\"CHAT_MODEL\"",
+     "mlflow.spanInputs": "\"{\\\"messages\\\": [{\\\"role\\\": \\\"user\\\", \\\"content\\\": \\\"In the document synthetic-1796756012-0004-denial.pdf, what does the letter say about the deadline for filing an appeal? Quote the exact sentence from the document and give its page.\\\"}]}\"",
+     "mlflow.spanOutputs": "\"{\\\"generations\\\": [[{\\\"message\\\": {\\\"type\\\": \\\"ai\\\", \\\"content\\\": []}}]]}\""
+    },
+    "links": []
+   },
+   {
+    "trace_id": "9/eS0Nxc9zZIGOmmA21uQA==",
+    "span_id": "Dwl7ADpXuzg=",
+    "parent_span_id": "a7IvqacLMx4=",
+    "name": "search_document_chunks",
+    "kind": "SPAN_KIND_INTERNAL",
+    "start_time_unix_nano": 1796773147967576387,
+    "end_time_unix_nano": 1796773148827218859,
+    "events": [],
+    "status": {
+     "code": "STATUS_CODE_OK",
+     "message": ""
+    },
+    "attributes": {
+     "mlflow.traceRequestId": "\"tr-f7f792d0dc5cf7364818e9a6036d6e40\"",
+     "mlflow.spanType": "\"TOOL\"",
+     "mlflow.spanInputs": "\"{\\\"document_path\\\": \\\"synthetic-1796756012-0004-denial.pdf\\\", \\\"limit\\\": 5, \\\"query\\\": \\\"deadline for filing an appeal\\\"}\"",
+     "mlflow.spanOutputs": "\"{\\\"content\\\": \\\"{\\\\n  \\\\\\\"query\\\\\\\": \\\\\\\"deadline for filing an appeal\\\\\\\",\\\\n  \\\\\\\"mode\\\\\\\": \\\\\\\"hybrid\\\\\\\",\\\\n  \\\\\\\"document_path\\\\\\\": \\\\\\\"synthetic-1796756012-0004-denial.pdf\\\\\\\",\\\\n  \\\\\\\"count\\\\\\\": 2,\\\\n  \\\\\\\"results\\\\\\\": [\\\\n    {\\\\n      \\\\\\\"document_path\\\\\\\": \\\\\\\"dbfs:/Volumes/<catalog>/lakercm_dev/documents_input/synthetic-1796756012-0004-denial.pdf\\\\\\\",\\\\n      \\\\\\\"document_id\\\\\\\": \\\\\\\"uuid-1\\\\\\\",\\\\n      \\\\\\\"document_name\\\\\\\": \\\\\\\"synthetic-1796756012-0004-denial.pdf\\\\\\\",\\\\n      \\\\\\\"chunk_position\\\\\\\": 1,\\\\n      \\\\\\\"text\\\\\\\": \\\\\\\"\\\\\\\\nSilver Harbor has reviewed the claim submitted by Dr. Kevin Parker of Wilson Cardiology Group for services\\\\\\\\nprovided to Nicole Hayden on 2026-12-06. The claim billed procedure code 93000 (Routine electrocardiogram\\\\\\\\nwith interpretation) with diagnosis codes R07.9 (Chest pain, unspecified), I48.91 (Unspecified atrial fibrillation),\\\\\\\\nI25.10 (Atherosclerotic heart disease of native coronary artery) and M54.50 (Low back pain, unspecified).\\\\\\\\nThis claim has been denied under Claim Adjustment Reason Code 55: procedure or treatment deemed\\\\\\\\nexperimental or investigational. The records submitted state that the tracing was obtained and interpreted as\\\\\\\\npart of a screening protocol that the plan classifies as investigational. The records did not show that it was\\\\\\\\nordered to evaluate the member's chest pain or cardiac conditions. No payment has been issued for this\\\\\\\\nservice.\\\\\\\\n\\\\\\\\nThis determination is based on Silver Harbor POL-SH-ECG-015 (Electrocardiogram, eff. 2026-01-01). Under\\\\\\\\nthis policy, a 12-lead electrocardiogram is covered when it is medically necessary to evaluate symptoms such\\\\\\\\nas chest pain, to monitor a known arrhythmia such as atrial fibrillation, or to manage established coronary artery\\\\\\\\ndisease. The study must be performed and interpreted using standard clinical methods.\\\\\\\\n\\\\\\\\nThe policy excludes electrocardiograms performed under investigational protocols, experimental interpretation\\\\\\\\nmethods, or research-based screening programs. It also states that a diagnosis unrelated to the heart, such as\\\\\\\\nlow back pain, does not support the medical need for the study. The documentation we received did not show\\\\\\\\nthat the 93000 service was performed under standard clinical methods. For this reason, the service does not\\\\\\\\nmeet the policy's coverage criteria.\\\\\\\\n\\\\\\\\nNicole Hayden, or Dr. Kevin Parker on her behalf, may ask Silver Harbor to reconsider this decision. A written\\\\\\\\nappeal must be submitted within 180 days of the date you receive this notice. Please send it to Silver Harbor,\\\\\\\\nAppeals Department, 51125 Daniels Crossing, Contrerasborough, NJ 07503.\\\\\\\\nPlease include:\\\\\\\\n\\\\\\\\u2022 A copy of this notice and the member ID\\\\\\\\n\\\\\\\\u2022 Office notes from the 2026-12-06 visit describing the symptoms and the reason the electrocardiogram was\\\\\\\\nordered\\\\\\\\n\\\\\\\\u2022 The electrocardiogram tracing and the signed interpretation\\\\\\\\n\\\\\\\\u2022 Any letter from the provider explaining why the study was medically necessary\\\\\\\\nA reviewer who was not involved in this decision will review your appeal, and a decision will be issued in writing.\\\\\\\\nIf the appeal is denied, you may have the right to an independent external review.\\\\\\\\nSummary: Silver Harbor denied the electrocardiogram (93000) billed for Nicole Hayden on 2026-12-06 under CARC 55 as\\\\\\\\nexperimental or investigational per Silver Harbor POL-SH-ECG-015 (Electrocardiogram, eff. 2026-01-01), and the notice explains\\\\\\\\nhow to appeal.\\\\\\\\n\\\\\\\",\\\\n      \\\\\\\"page_id\\\\\\\": 0,\\\\n      \\\\\\\"image_uri\\\\\\\": \\\\\\\"/Volumes/<catalog>/lakercm_dev/documents_output/page_images/hex-1.jpg\\\\\\\"\\\\n    },\\\\n    {\\\\n      \\\\\\\"document_path\\\\\\\": \\\\\\\"dbfs:/Volumes/<catalog>/lakercm_dev/documents_input/synthetic-1796756012-0004-denial.pdf\\\\\\\",\\\\n      \\\\\\\"document_id\\\\\\\": \\\\\\\"uuid-1\\\\\\\",\\\\n      \\\\\\\"document_name\\\\\\\": \\\\\\\"synthetic-1796756012-0004-denial.pdf\\\\\\\",\\\\n      \\\\\\\"chunk_position\\\\\\\": 0,\\\\n      \\\\\\\"text\\\\\\\": \\\\\\\"\\\\\\\\n51125 Daniels Crossing, Contrerasborough, NJ 07503\\\\\\\\n\\\\\\\\n<table><thead><tr><th>Patient</th><td>Nicole Hayden</td></tr></thead><tbody><tr><th>Date of birth</th><td>2004-01-29</td></tr><tr><th>Member ID</th><td>SIL101104729</td></tr><tr><th>Payer</th><td>Silver Harbor</td></tr><tr><th>Provider</th><td>Wilson Cardiology Group</td></tr><tr><th>Rendering provider</th><td>Dr. Kevin Parker</td></tr><tr><th>Provider NPI</th><td>1845551444</td></tr><tr><th>Date of service</th><td>2026-12-06</td></tr><tr><th>Diagnosis codes</th><td>R07.9 \\\\\\\\u2014 Chest pain, unspecified<br>I48.91 \\\\\\\\u2014 Unspecified atrial fibrillation<br>I25.10 \\\\\\\\u2014 Atherosclerotic heart disease of native coronary artery<br>M54.50 \\\\\\\\u2014 Low back pain, unspecified</td></tr><tr><th>Procedure codes</th><td>93000 \\\\\\\\u2014 Routine electrocardiogram with interpretation</td></tr><tr><th>Payer policy</th><td>Silver Harbor POL-SH-ECG-015 (Electrocardiogram, eff. 2026-01-01)</td></tr><tr><th>Denial reason</th><td>CARC 55: Procedure or treatment deemed experimental or investigational</td></tr></tbody></table>\\\\\\\\n\\\\\\\",\\\\n      \\\\\\\"page_id\\\\\\\": 0,\\\\n      \\\\\\\"image_uri\\\\\\\": \\\\\\\"/Volumes/<catalog>/lakercm_dev/documents_output/page_images/hex-1.jpg\\\\\\\"\\\\n    }\\\\n  ]\\\\n}\\\", \\\"name\\\": \\\"search_document_chunks\\\", \\\"tool_call_id\\\": \\\"call-1\\\", \\\"type\\\": \\\"tool\\\", \\\"status\\\": \\\"success\\\"}\""
+    },
+    "links": []
+   },
+   {
+    "trace_id": "9/eS0Nxc9zZIGOmmA21uQA==",
+    "span_id": "6dGdTmnm6jQ=",
+    "parent_span_id": "a7IvqacLMx4=",
+    "name": "ChatOpenAI",
+    "kind": "SPAN_KIND_INTERNAL",
+    "start_time_unix_nano": 1796773148837683826,
+    "end_time_unix_nano": 1796773152244392776,
+    "events": [],
+    "status": {
+     "code": "STATUS_CODE_OK",
+     "message": ""
+    },
+    "attributes": {
+     "mlflow.traceRequestId": "\"tr-f7f792d0dc5cf7364818e9a6036d6e40\"",
+     "mlflow.spanType": "\"CHAT_MODEL\"",
+     "mlflow.spanInputs": "\"[[{\\\"type\\\": \\\"human\\\", \\\"content\\\": \\\"In the document synthetic-1796756012-0004-denial.pdf, what does the letter say about the deadline for filing an appeal? Quote the exact sentence from the document and give its page.\\\"}, {\\\"type\\\": \\\"ai\\\", \\\"content\\\": [], \\\"tool_calls\\\": [{\\\"id\\\": \\\"call-1\\\", \\\"type\\\": \\\"tool_call\\\", \\\"name\\\": \\\"search_document_chunks\\\"}]}, {\\\"type\\\": \\\"tool\\\", \\\"content\\\": \\\"{\\\\n  \\\\\\\"query\\\\\\\": \\\\\\\"deadline for filing an appeal\\\\\\\",\\\\n  \\\\\\\"mode\\\\\\\": \\\\\\\"hybrid\\\\\\\",\\\\n  \\\\\\\"document_path\\\\\\\": \\\\\\\"synthetic-1796756012-0004-denial.pdf\\\\\\\",\\\\n  \\\\\\\"count\\\\\\\": 2,\\\\n  \\\\\\\"results\\\\\\\": [\\\\n    {\\\\n      \\\\\\\"document_path\\\\\\\": \\\\\\\"dbfs:/Volumes/<catalog>/lakercm_dev/documents_input/synthetic-1796756012-0004-denial.pdf\\\\\\\",\\\\n      \\\\\\\"document_id\\\\\\\": \\\\\\\"uuid-1\\\\\\\",\\\\n      \\\\\\\"document_name\\\\\\\": \\\\\\\"synthetic-1796756012-0004-denial.pdf\\\\\\\",\\\\n      \\\\\\\"chunk_position\\\\\\\": 1,\\\\n      \\\\\\\"text\\\\\\\": \\\\\\\"\\\\\\\\nSilver Harbor has reviewed the claim submitted by Dr. Kevin Parker of Wilson Cardiology Group for services\\\\\\\\nprovided to Nicole Hayden on 2026-12-06. The claim billed procedure code 93000 (Routine electrocardiogram\\\\\\\\nwith interpretation) with diagnosis codes R07.9 (Chest pain, unspecified), I48.91 (Unspecified atrial fibrillation),\\\\\\\\nI25.10 (Atherosclerotic heart disease of native coronary artery) and M54.50 (Low back pain, unspecified).\\\\\\\\nThis claim has been denied under Claim Adjustment Reason Code 55: procedure or treatment deemed\\\\\\\\nexperimental or investigational. The records submitted state that the tracing was obtained and interpreted as\\\\\\\\npart of a screening protocol that the plan classifies as investigational. The records did not show that it was\\\\\\\\nordered to evaluate the member's chest pain or cardiac conditions. No payment has been issued for this\\\\\\\\nservice.\\\\\\\\n\\\\\\\\nThis determination is based on Silver Harbor POL-SH-ECG-015 (Electrocardiogram, eff. 2026-01-01). Under\\\\\\\\nthis policy, a 12-lead electrocardiogram is covered when it is medically necessary to evaluate symptoms such\\\\\\\\nas chest pain, to monitor a known arrhythmia such as atrial fibrillation, or to manage established coronary artery\\\\\\\\ndisease. The study must be performed and interpreted using standard clinical methods.\\\\\\\\n\\\\\\\\nThe policy excludes electrocardiograms performed under investigational protocols, experimental interpretation\\\\\\\\nmethods, or research-based screening programs. It also states that a diagnosis unrelated to the heart, such as\\\\\\\\nlow back pain, does not support the medical need for the study. The documentation we received did not show\\\\\\\\nthat the 93000 service was performed under standard clinical methods. For this reason, the service does not\\\\\\\\nmeet the policy's coverage criteria.\\\\\\\\n\\\\\\\\nNicole Hayden, or Dr. Kevin Parker on her behalf, may ask Silver Harbor to reconsider this decision. A written\\\\\\\\nappeal must be submitted within 180 days of the date you receive this notice. Please send it to Silver Harbor,\\\\\\\\nAppeals Department, 51125 Daniels Crossing, Contrerasborough, NJ 07503.\\\\\\\\nPlease include:\\\\\\\\n\\\\\\\\u2022 A copy of this notice and the member ID\\\\\\\\n\\\\\\\\u2022 Office notes from the 2026-12-06 visit describing the symptoms and the reason the electrocardiogram was\\\\\\\\nordered\\\\\\\\n\\\\\\\\u2022 The electrocardiogram tracing and the signed interpretation\\\\\\\\n\\\\\\\\u2022 Any letter from the provider explaining why the study was medically necessary\\\\\\\\nA reviewer who was not involved in this decision will review your appeal, and a decision will be issued in writing.\\\\\\\\nIf the appeal is denied, you may have the right to an independent external review.\\\\\\\\nSummary: Silver Harbor denied the electrocardiogram (93000) billed for Nicole Hayden on 2026-12-06 under CARC 55 as\\\\\\\\nexperimental or investigational per Silver Harbor POL-SH-ECG-015 (Electrocardiogram, eff. 2026-01-01), and the notice explains\\\\\\\\nhow to appeal.\\\\\\\\n\\\\\\\",\\\\n      \\\\\\\"page_id\\\\\\\": 0,\\\\n      \\\\\\\"image_uri\\\\\\\": \\\\\\\"/Volumes/<catalog>/lakercm_dev/documents_output/page_images/hex-1.jpg\\\\\\\"\\\\n    },\\\\n    {\\\\n      \\\\\\\"document_path\\\\\\\": \\\\\\\"dbfs:/Volumes/<catalog>/lakercm_dev/documents_input/synthetic-1796756012-0004-denial.pdf\\\\\\\",\\\\n      \\\\\\\"document_id\\\\\\\": \\\\\\\"uuid-1\\\\\\\",\\\\n      \\\\\\\"document_name\\\\\\\": \\\\\\\"synthetic-1796756012-0004-denial.pdf\\\\\\\",\\\\n      \\\\\\\"chunk_position\\\\\\\": 0,\\\\n      \\\\\\\"text\\\\\\\": \\\\\\\"\\\\\\\\n51125 Daniels Crossing, Contrerasborough, NJ 07503\\\\\\\\n\\\\\\\\n<table><thead><tr><th>Patient</th><td>Nicole Hayden</td></tr></thead><tbody><tr><th>Date of birth</th><td>2004-01-29</td></tr><tr><th>Member ID</th><td>SIL101104729</td></tr><tr><th>Payer</th><td>Silver Harbor</td></tr><tr><th>Provider</th><td>Wilson Cardiology Group</td></tr><tr><th>Rendering provider</th><td>Dr. Kevin Parker</td></tr><tr><th>Provider NPI</th><td>1845551444</td></tr><tr><th>Date of service</th><td>2026-12-06</td></tr><tr><th>Diagnosis codes</th><td>R07.9 \\\\\\\\u2014 Chest pain, unspecified<br>I48.91 \\\\\\\\u2014 Unspecified atrial fibrillation<br>I25.10 \\\\\\\\u2014 Atherosclerotic heart disease of native coronary artery<br>M54.50 \\\\\\\\u2014 Low back pain, unspecified</td></tr><tr><th>Procedure codes</th><td>93000 \\\\\\\\u2014 Routine electrocardiogram with interpretation</td></tr><tr><th>Payer policy</th><td>Silver Harbor POL-SH-ECG-015 (Electrocardiogram, eff. 2026-01-01)</td></tr><tr><th>Denial reason</th><td>CARC 55: Procedure or treatment deemed experimental or investigational</td></tr></tbody></table>\\\\\\\\n\\\\\\\",\\\\n      \\\\\\\"page_id\\\\\\\": 0,\\\\n      \\\\\\\"image_uri\\\\\\\": \\\\\\\"/Volumes/<catalog>/lakercm_dev/documents_output/page_images/hex-1.jpg\\\\\\\"\\\\n    }\\\\n  ]\\\\n}\\\", \\\"name\\\": \\\"search_document_chunks\\\", \\\"tool_call_id\\\": \\\"call-1\\\"}]]\"",
+     "mlflow.spanOutputs": "\"{\\\"choices\\\": [{\\\"message\\\": {\\\"role\\\": \\\"assistant\\\", \\\"content\\\": [{\\\"text\\\": \\\"## Appeal Deadline \\\\u2014 synthetic-1796756012-0004-denial.pdf\\\\n\\\\nThe letter states the appeal deadline on **page 1** (Silver Harbor denial notice, CARC 55):\\\\n\\\\n> \\\\\\\"A written appeal must be submitted within 180 days of the date you receive this notice.\\\\\\\"\\\\n\\\\n**Context:** The appeal can be filed by Nicole Hayden, or by Dr. Kevin Parker (Wilson Cardiology Group) on her behalf, and must be sent to Silver Harbor, Appeals Department, 51125 Daniels Crossing, Contrerasborough, NJ 07503.\\\", \\\"type\\\": \\\"text\\\"}]}}]}\""
+    },
+    "links": []
+   }
+  ]
+ }
+}

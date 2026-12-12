@@ -1,0 +1,62 @@
+{
+  "plan_version": 2,
+  "cli_version": "1.30.0",
+  "lineage": "00000000-0000-0000-0000-000000000001",
+  "serial": 1,
+  "plan": {
+    "resources.experiments.slot_traces_experiment": {
+      "action": "skip",
+      "remote_state": {
+        "artifact_location": "dbfs:/databricks/mlflow-tracking/1234",
+        "creation_time": 1796697516278,
+        "experiment_id": "1234",
+        "last_update_time": 1796697516278,
+        "lifecycle_stage": "active",
+        "name": "/Shared/lakercm/slot-traces_pv3",
+        "tags": [
+          {"key": "mlflow.experiment.databricksTelemetryDestinationId", "value": "00000000-0000-0000-0000-000000000002"},
+          {"key": "mlflow.experiment.databricksTraceAnnotationStorageTable", "value": "cat.lakercm_dev.pv3_agent_traces_otel_annotations"},
+          {"key": "mlflow.experiment.databricksTraceDestinationPath", "value": "cat.lakercm_dev.pv3_agent_traces"},
+          {"key": "mlflow.experiment.databricksTraceLogStorageTable", "value": "cat.lakercm_dev.pv3_agent_traces_otel_logs"},
+          {"key": "mlflow.experiment.databricksTraceMetricStorageTable", "value": "cat.lakercm_dev.pv3_agent_traces_otel_metrics"},
+          {"key": "mlflow.experiment.databricksTraceSpanStorageTable", "value": "cat.lakercm_dev.pv3_agent_traces_otel_spans"},
+          {"key": "mlflow.experiment.databricksTraceStorageTable", "value": "cat.lakercm_dev.pv3_agent_traces_trace_unified"},
+          {"key": "mlflow.experiment.databricksTraceUserTablePrefix", "value": "pv3_agent_traces"},
+          {"key": "mlflow.monitoring.sqlWarehouseId", "value": "wh-1"},
+          {"key": "mlflow.ownerId", "value": "1"},
+          {"key": "mlflow.experiment.sourceName", "value": "/Shared/lakercm/slot-traces_pv3"},
+          {"key": "mlflow.ownerId", "value": "1"},
+          {"key": "mlflow.ownerEmail", "value": "owner@example.com"},
+          {"key": "mlflow.experimentType", "value": "MLFLOW_EXPERIMENT"}
+        ],
+        "trace_location": {
+          "uc_trace_location": {
+            "catalog": "cat",
+            "effective_table_prefix": "pv3_agent_traces",
+            "schema": "lakercm_dev",
+            "table_prefix": "pv3_agent_traces"
+          }
+        }
+      },
+      "changes": {
+        "artifact_location": {
+          "action": "skip",
+          "reason": "immutable_backend_value",
+          "remote": "dbfs:/databricks/mlflow-tracking/1234"
+        },
+        "tags": {
+          "action": "skip",
+          "reason": "terraform_compat",
+          "old": [{"key": "mlflow.monitoring.sqlWarehouseId", "value": "wh-1"}],
+          "new": [{"key": "mlflow.monitoring.sqlWarehouseId", "value": "wh-1"}],
+          "remote": [{"key": "mlflow.monitoring.sqlWarehouseId", "value": "wh-1"}]
+        },
+        "trace_location.uc_trace_location.effective_table_prefix": {
+          "action": "skip",
+          "reason": "spec:output_only",
+          "remote": "pv3_agent_traces"
+        }
+      }
+    }
+  }
+}

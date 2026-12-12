@@ -1,0 +1,894 @@
+{
+  "arm": "vector_search",
+  "k": 4,
+  "captured_at": "2026-11-24T17:32:30+00:00",
+  "corpus_hash": "0b92dfec36accd6cab94bb562afaaf093a27ac40f80890b2dd2cf7e6c3dae847",
+  "corpus_rows": 15,
+  "corpus_error": null,
+  "results": [
+    {
+      "qid": "mri-direct",
+      "expected": "POL-VD-MRI-001",
+      "kind": "direct",
+      "ids": [
+        "POL-VD-MRI-001",
+        "POL-VD-PA-014",
+        "POL-KS-INJ-017",
+        "POL-SH-SPEC-002"
+      ],
+      "scores": [
+        0.7202676782515285,
+        0.6171560782669153,
+        0.6057641611726725,
+        0.5865815468688677
+      ]
+    },
+    {
+      "qid": "mri-para",
+      "expected": "POL-VD-MRI-001",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-VD-MRI-001",
+        "POL-VD-PA-014",
+        "POL-OK-PT-021",
+        "POL-KS-INJ-017"
+      ],
+      "scores": [
+        0.7892664442758219,
+        0.5957821993015663,
+        0.5949157457800804,
+        0.5913975983310767
+      ]
+    },
+    {
+      "qid": "mri-two-payer",
+      "expected": "POL-VD-MRI-001",
+      "kind": "two_payer",
+      "ids": [
+        "POL-VD-MRI-001",
+        "POL-SH-SPEC-002",
+        "POL-KS-INJ-017",
+        "POL-VD-PA-014"
+      ],
+      "scores": [
+        0.7108077697769454,
+        0.6543809744143496,
+        0.6057827905605989,
+        0.5919171610204206
+      ]
+    },
+    {
+      "qid": "pa-direct",
+      "expected": "POL-VD-PA-014",
+      "kind": "direct",
+      "ids": [
+        "POL-VD-PA-014",
+        "POL-VD-MRI-001",
+        "POL-KS-INJ-017",
+        "POL-KS-RESP-019"
+      ],
+      "scores": [
+        0.7049955201929904,
+        0.5900952684394246,
+        0.5826197602507428,
+        0.5728185195966577
+      ]
+    },
+    {
+      "qid": "pa-para",
+      "expected": "POL-VD-PA-014",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-VD-PA-014",
+        "POL-VD-MRI-001",
+        "POL-KS-INJ-017",
+        "POL-SV-DEN-031"
+      ],
+      "scores": [
+        0.7948451034736068,
+        0.614800012088623,
+        0.5863507871394921,
+        0.5779155953622582
+      ]
+    },
+    {
+      "qid": "pa-code",
+      "expected": "POL-VD-PA-014",
+      "kind": "code_only",
+      "ids": [
+        "POL-SH-SPEC-002",
+        "POL-SV-EM-022",
+        "POL-VD-PA-014",
+        "POL-KS-INJ-017"
+      ],
+      "scores": [
+        0.4717879019854949,
+        0.46602292565620446,
+        0.45879364439681247,
+        0.45745003325008116
+      ]
+    },
+    {
+      "qid": "pa-two-payer",
+      "expected": "POL-VD-PA-014",
+      "kind": "two_payer",
+      "ids": [
+        "POL-VD-PA-014",
+        "POL-VD-MRI-001",
+        "POL-OK-PT-021",
+        "POL-KS-INJ-017"
+      ],
+      "scores": [
+        0.6406715754220763,
+        0.6254481814695046,
+        0.6023014767937503,
+        0.5882599997986757
+      ]
+    },
+    {
+      "qid": "em-direct",
+      "expected": "POL-SV-EM-022",
+      "kind": "direct",
+      "ids": [
+        "POL-SV-EM-022",
+        "POL-OK-SPEC-012",
+        "POL-SV-ELIG-040",
+        "POL-KS-INJ-017"
+      ],
+      "scores": [
+        0.6241184530905595,
+        0.542076045251299,
+        0.5383620789810111,
+        0.5374000031246758
+      ]
+    },
+    {
+      "qid": "em-para",
+      "expected": "POL-SV-EM-022",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-SV-EM-022",
+        "POL-OK-PT-021",
+        "POL-SV-ELIG-040",
+        "POL-OK-SPEC-012"
+      ],
+      "scores": [
+        0.7590714676733228,
+        0.6065919328933809,
+        0.5750303623302055,
+        0.5742295146966688
+      ]
+    },
+    {
+      "qid": "em-code",
+      "expected": "POL-SV-EM-022",
+      "kind": "code_only",
+      "ids": [
+        "POL-SH-SPEC-002",
+        "POL-OK-SPEC-012",
+        "POL-SV-EM-022",
+        "POL-VD-PA-014"
+      ],
+      "scores": [
+        0.4822371318623136,
+        0.4785846395845418,
+        0.4710580634070685,
+        0.4694570500210094
+      ]
+    },
+    {
+      "qid": "den-direct",
+      "expected": "POL-SV-DEN-031",
+      "kind": "direct",
+      "ids": [
+        "POL-SV-DEN-031",
+        "POL-SV-ELIG-040",
+        "POL-SH-SPEC-002",
+        "POL-OK-SPEC-012"
+      ],
+      "scores": [
+        0.6266982129762492,
+        0.588901340897678,
+        0.5470068248751203,
+        0.5311812150584277
+      ]
+    },
+    {
+      "qid": "den-para",
+      "expected": "POL-SV-DEN-031",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-SV-DEN-031",
+        "POL-SV-ELIG-040",
+        "POL-OK-SPEC-012",
+        "POL-VD-PA-014"
+      ],
+      "scores": [
+        0.7755592478199197,
+        0.6456095860675789,
+        0.5708395117485061,
+        0.5500836665037706
+      ]
+    },
+    {
+      "qid": "den-resubmit",
+      "expected": "POL-SV-DEN-031",
+      "kind": "direct",
+      "ids": [
+        "POL-SV-DEN-031",
+        "POL-SH-SPEC-002",
+        "POL-SV-ELIG-040",
+        "POL-OK-SPEC-012"
+      ],
+      "scores": [
+        0.6594399147714056,
+        0.6278076494403844,
+        0.608407314198255,
+        0.5747461551433525
+      ]
+    },
+    {
+      "qid": "col-direct",
+      "expected": "POL-KS-COL-008",
+      "kind": "direct",
+      "ids": [
+        "POL-KS-COL-008",
+        "POL-OK-LAB-005",
+        "POL-SH-AWV-009",
+        "POL-VD-DRUG-026"
+      ],
+      "scores": [
+        0.6961539801267959,
+        0.5355278401616376,
+        0.533424404281222,
+        0.5312065697814699
+      ]
+    },
+    {
+      "qid": "col-para",
+      "expected": "POL-KS-COL-008",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-KS-COL-008",
+        "POL-SH-ECG-015",
+        "POL-SH-AWV-009",
+        "POL-OK-LAB-005"
+      ],
+      "scores": [
+        0.7328106128701709,
+        0.5467340593227901,
+        0.5446094021438874,
+        0.5350573913016701
+      ]
+    },
+    {
+      "qid": "col-code",
+      "expected": "POL-KS-COL-008",
+      "kind": "code_only",
+      "ids": [
+        "POL-SH-SPEC-002",
+        "POL-VD-PA-014",
+        "POL-SV-EM-022",
+        "POL-OK-SPEC-012"
+      ],
+      "scores": [
+        0.5002737434763911,
+        0.4750679541671232,
+        0.47363048993867407,
+        0.46805755514173536
+      ]
+    },
+    {
+      "qid": "col-two-payer-pa",
+      "expected": "POL-KS-COL-008",
+      "kind": "two_payer",
+      "ids": [
+        "POL-KS-COL-008",
+        "POL-OK-SPEC-012",
+        "POL-VD-PA-014",
+        "POL-KS-INJ-017"
+      ],
+      "scores": [
+        0.6418156073926845,
+        0.5562535350227009,
+        0.5524382047653587,
+        0.5318070519387411
+      ]
+    },
+    {
+      "qid": "col-two-payer-modifier",
+      "expected": "POL-KS-COL-008",
+      "kind": "two_payer",
+      "ids": [
+        "POL-KS-COL-008",
+        "POL-VD-DRUG-026",
+        "POL-OK-SPEC-012",
+        "POL-OK-LAB-005"
+      ],
+      "scores": [
+        0.6274596169296444,
+        0.5612432505050463,
+        0.5346529869813881,
+        0.5252376853230344
+      ]
+    },
+    {
+      "qid": "inj-direct",
+      "expected": "POL-KS-INJ-017",
+      "kind": "direct",
+      "ids": [
+        "POL-KS-INJ-017",
+        "POL-VD-DRUG-026",
+        "POL-OK-LAB-005",
+        "POL-OK-PT-021"
+      ],
+      "scores": [
+        0.6192643744540691,
+        0.5542423276493988,
+        0.5052483716704479,
+        0.5040746056276346
+      ]
+    },
+    {
+      "qid": "inj-para",
+      "expected": "POL-KS-INJ-017",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-KS-INJ-017",
+        "POL-VD-DRUG-026",
+        "POL-OK-LAB-005",
+        "POL-OK-PT-021"
+      ],
+      "scores": [
+        0.6976507485561659,
+        0.5557645545760503,
+        0.5510361885545159,
+        0.5439318821124062
+      ]
+    },
+    {
+      "qid": "inj-code",
+      "expected": "POL-KS-INJ-017",
+      "kind": "code_only",
+      "ids": [
+        "POL-VD-PA-014",
+        "POL-SV-EM-022",
+        "POL-SH-SPEC-002",
+        "POL-SH-AWV-009"
+      ],
+      "scores": [
+        0.46726527731488776,
+        0.4659666796248258,
+        0.4642369932652505,
+        0.4561219195553899
+      ]
+    },
+    {
+      "qid": "lab-direct",
+      "expected": "POL-OK-LAB-005",
+      "kind": "direct",
+      "ids": [
+        "POL-OK-LAB-005",
+        "POL-SV-EM-022",
+        "POL-SH-SPEC-002",
+        "POL-KS-INJ-017"
+      ],
+      "scores": [
+        0.5588110571699116,
+        0.5368030180271541,
+        0.5292934192937137,
+        0.5110708855496076
+      ]
+    },
+    {
+      "qid": "lab-para",
+      "expected": "POL-OK-LAB-005",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-OK-LAB-005",
+        "POL-KS-COL-008",
+        "POL-SH-AWV-009",
+        "POL-OK-SPEC-012"
+      ],
+      "scores": [
+        0.7018945195946023,
+        0.5730842575663793,
+        0.5582748774923072,
+        0.5296555930022412
+      ]
+    },
+    {
+      "qid": "lab-code",
+      "expected": "POL-OK-LAB-005",
+      "kind": "code_only",
+      "ids": [
+        "POL-SH-SPEC-002",
+        "POL-OK-SPEC-012",
+        "POL-SV-EM-022",
+        "POL-VD-DRUG-026"
+      ],
+      "scores": [
+        0.49161493218502483,
+        0.48606400376365855,
+        0.48580970392122874,
+        0.4784722583211795
+      ]
+    },
+    {
+      "qid": "ref-direct",
+      "expected": "POL-OK-SPEC-012",
+      "kind": "direct",
+      "ids": [
+        "POL-OK-SPEC-012",
+        "POL-KS-INJ-017",
+        "POL-SV-EM-022",
+        "POL-SH-AWV-009"
+      ],
+      "scores": [
+        0.6986028611402443,
+        0.566839043503734,
+        0.5522167290220573,
+        0.5448322643284276
+      ]
+    },
+    {
+      "qid": "ref-para",
+      "expected": "POL-OK-SPEC-012",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-OK-SPEC-012",
+        "POL-SV-EM-022",
+        "POL-VD-PA-014",
+        "POL-KS-INJ-017"
+      ],
+      "scores": [
+        0.5975202882382176,
+        0.5572015408303775,
+        0.5488810158834119,
+        0.5449440151896843
+      ]
+    },
+    {
+      "qid": "ref-retro",
+      "expected": "POL-OK-SPEC-012",
+      "kind": "direct",
+      "ids": [
+        "POL-OK-SPEC-012",
+        "POL-SV-ELIG-040",
+        "POL-SV-EM-022",
+        "POL-KS-INJ-017"
+      ],
+      "scores": [
+        0.6232619150633507,
+        0.5772224066252568,
+        0.576610278153548,
+        0.5616275121570813
+      ]
+    },
+    {
+      "qid": "spec-direct",
+      "expected": "POL-SH-SPEC-002",
+      "kind": "direct",
+      "ids": [
+        "POL-SH-SPEC-002",
+        "POL-SV-DEN-031",
+        "POL-OK-SPEC-012",
+        "POL-KS-INJ-017"
+      ],
+      "scores": [
+        0.6548412737869098,
+        0.5589929500574006,
+        0.554233568608557,
+        0.5541786156214432
+      ]
+    },
+    {
+      "qid": "spec-para",
+      "expected": "POL-SH-SPEC-002",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-SH-SPEC-002",
+        "POL-SV-DEN-031",
+        "POL-SV-ELIG-040",
+        "POL-OK-SPEC-012"
+      ],
+      "scores": [
+        0.7339100989770485,
+        0.6560263735571388,
+        0.5973451293191264,
+        0.5534445519983962
+      ]
+    },
+    {
+      "qid": "spec-two-payer",
+      "expected": "POL-SH-SPEC-002",
+      "kind": "two_payer",
+      "ids": [
+        "POL-SH-SPEC-002",
+        "POL-KS-INJ-017",
+        "POL-VD-MRI-001",
+        "POL-SV-DEN-031"
+      ],
+      "scores": [
+        0.7384608151128055,
+        0.5961893105239194,
+        0.5874746640722768,
+        0.5699117117807909
+      ]
+    },
+    {
+      "qid": "awv-direct",
+      "expected": "POL-SH-AWV-009",
+      "kind": "direct",
+      "ids": [
+        "POL-SH-AWV-009",
+        "POL-OK-PT-021",
+        "POL-OK-SPEC-012",
+        "POL-VD-MRI-001"
+      ],
+      "scores": [
+        0.6547759310161649,
+        0.5527120114464138,
+        0.5499923278761153,
+        0.5445765101019597
+      ]
+    },
+    {
+      "qid": "awv-para",
+      "expected": "POL-SH-AWV-009",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-SH-AWV-009",
+        "POL-OK-SPEC-012",
+        "POL-SV-EM-022",
+        "POL-OK-LAB-005"
+      ],
+      "scores": [
+        0.6759324771385792,
+        0.5789976129647012,
+        0.5679157952306911,
+        0.5602404365172167
+      ]
+    },
+    {
+      "qid": "awv-code",
+      "expected": "POL-SH-AWV-009",
+      "kind": "code_only",
+      "ids": [
+        "POL-SH-SPEC-002",
+        "POL-SV-EM-022",
+        "POL-OK-SPEC-012",
+        "POL-VD-PA-014"
+      ],
+      "scores": [
+        0.4782116724675193,
+        0.47733983366577915,
+        0.4716974814425405,
+        0.46584258027046416
+      ]
+    },
+    {
+      "qid": "drug-direct",
+      "expected": "POL-VD-DRUG-026",
+      "kind": "direct",
+      "ids": [
+        "POL-VD-DRUG-026",
+        "POL-KS-INJ-017",
+        "POL-OK-LAB-005",
+        "POL-SV-EM-022"
+      ],
+      "scores": [
+        0.7116293519105578,
+        0.5743762398791088,
+        0.5352827182130987,
+        0.533670426326718
+      ]
+    },
+    {
+      "qid": "drug-para",
+      "expected": "POL-VD-DRUG-026",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-VD-DRUG-026",
+        "POL-VD-MRI-001",
+        "POL-SH-AWV-009",
+        "POL-OK-SPEC-012"
+      ],
+      "scores": [
+        0.6015515148381191,
+        0.5250516590580815,
+        0.522352677082121,
+        0.5197243615971412
+      ]
+    },
+    {
+      "qid": "drug-code",
+      "expected": "POL-VD-DRUG-026",
+      "kind": "code_only",
+      "ids": [
+        "POL-SH-SPEC-002",
+        "POL-SV-EM-022",
+        "POL-VD-PA-014",
+        "POL-KS-INJ-017"
+      ],
+      "scores": [
+        0.491732161141402,
+        0.4869272106543466,
+        0.48379009409664275,
+        0.48099744882282164
+      ]
+    },
+    {
+      "qid": "drug-two-payer",
+      "expected": "POL-VD-DRUG-026",
+      "kind": "two_payer",
+      "ids": [
+        "POL-KS-INJ-017",
+        "POL-SV-EM-022",
+        "POL-VD-DRUG-026",
+        "POL-SH-AWV-009"
+      ],
+      "scores": [
+        0.5896550144907707,
+        0.5885784647728806,
+        0.5719733503241421,
+        0.5617423232475517
+      ]
+    },
+    {
+      "qid": "elig-direct",
+      "expected": "POL-SV-ELIG-040",
+      "kind": "direct",
+      "ids": [
+        "POL-SV-ELIG-040",
+        "POL-OK-SPEC-012",
+        "POL-SH-AWV-009",
+        "POL-SV-EM-022"
+      ],
+      "scores": [
+        0.5931005390799007,
+        0.5413359880908558,
+        0.531842782961118,
+        0.5292673069886852
+      ]
+    },
+    {
+      "qid": "elig-para",
+      "expected": "POL-SV-ELIG-040",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-SV-ELIG-040",
+        "POL-SV-DEN-031",
+        "POL-OK-SPEC-012",
+        "POL-SH-SPEC-002"
+      ],
+      "scores": [
+        0.6484267029072922,
+        0.5667442776685538,
+        0.5321868229806502,
+        0.5194377551936235
+      ]
+    },
+    {
+      "qid": "elig-para-2",
+      "expected": "POL-SV-ELIG-040",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-SV-DEN-031",
+        "POL-SV-ELIG-040",
+        "POL-SH-SPEC-002",
+        "POL-OK-SPEC-012"
+      ],
+      "scores": [
+        0.680124096431138,
+        0.6541246148890156,
+        0.5934298248764804,
+        0.5919348025433018
+      ]
+    },
+    {
+      "qid": "resp-direct",
+      "expected": "POL-KS-RESP-019",
+      "kind": "direct",
+      "ids": [
+        "POL-KS-RESP-019",
+        "POL-VD-DRUG-026",
+        "POL-SH-ECG-015",
+        "POL-SH-SPEC-002"
+      ],
+      "scores": [
+        0.6437582316398656,
+        0.5606830347841724,
+        0.5541791100285575,
+        0.5479344722429448
+      ]
+    },
+    {
+      "qid": "resp-para",
+      "expected": "POL-KS-RESP-019",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-KS-RESP-019",
+        "POL-SH-ECG-015",
+        "POL-KS-INJ-017",
+        "POL-VD-MRI-001"
+      ],
+      "scores": [
+        0.7727601583648783,
+        0.5665283566953652,
+        0.550137323456251,
+        0.545495247616165
+      ]
+    },
+    {
+      "qid": "resp-code",
+      "expected": "POL-KS-RESP-019",
+      "kind": "code_only",
+      "ids": [
+        "POL-SV-EM-022",
+        "POL-SV-ELIG-040",
+        "POL-SH-SPEC-002",
+        "POL-VD-MRI-001"
+      ],
+      "scores": [
+        0.47796956636538773,
+        0.4668591744054716,
+        0.4605561977923825,
+        0.4553097536784738
+      ]
+    },
+    {
+      "qid": "resp-two-payer",
+      "expected": "POL-KS-RESP-019",
+      "kind": "two_payer",
+      "ids": [
+        "POL-VD-PA-014",
+        "POL-KS-RESP-019",
+        "POL-KS-INJ-017",
+        "POL-SH-ECG-015"
+      ],
+      "scores": [
+        0.6321933494834678,
+        0.6278809281902467,
+        0.5666860533574991,
+        0.5600694323321679
+      ]
+    },
+    {
+      "qid": "pt-direct",
+      "expected": "POL-OK-PT-021",
+      "kind": "direct",
+      "ids": [
+        "POL-OK-PT-021",
+        "POL-VD-PA-014",
+        "POL-KS-INJ-017",
+        "POL-SV-EM-022"
+      ],
+      "scores": [
+        0.6837491987957547,
+        0.5852763649616247,
+        0.5643090874703098,
+        0.56036960356975
+      ]
+    },
+    {
+      "qid": "pt-para",
+      "expected": "POL-OK-PT-021",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-OK-PT-021",
+        "POL-SH-AWV-009",
+        "POL-VD-MRI-001",
+        "POL-KS-INJ-017"
+      ],
+      "scores": [
+        0.6948457344507538,
+        0.5783133649690516,
+        0.5761385490290695,
+        0.5637921882859062
+      ]
+    },
+    {
+      "qid": "pt-code",
+      "expected": "POL-OK-PT-021",
+      "kind": "code_only",
+      "ids": [
+        "POL-SH-SPEC-002",
+        "POL-OK-SPEC-012",
+        "POL-SV-EM-022",
+        "POL-VD-PA-014"
+      ],
+      "scores": [
+        0.47841952368217683,
+        0.46938603690574215,
+        0.4681072172301986,
+        0.46739943721538024
+      ]
+    },
+    {
+      "qid": "pt-two-payer",
+      "expected": "POL-OK-PT-021",
+      "kind": "two_payer",
+      "ids": [
+        "POL-OK-PT-021",
+        "POL-SV-DEN-031",
+        "POL-SV-EM-022",
+        "POL-KS-INJ-017"
+      ],
+      "scores": [
+        0.7243975634209595,
+        0.6106010995414451,
+        0.5995238473825599,
+        0.5895433677580332
+      ]
+    },
+    {
+      "qid": "ecg-direct",
+      "expected": "POL-SH-ECG-015",
+      "kind": "direct",
+      "ids": [
+        "POL-SH-ECG-015",
+        "POL-VD-MRI-001",
+        "POL-KS-RESP-019",
+        "POL-SH-SPEC-002"
+      ],
+      "scores": [
+        0.6344090886069299,
+        0.5253809131217753,
+        0.5242199129302247,
+        0.5214870660866827
+      ]
+    },
+    {
+      "qid": "ecg-para",
+      "expected": "POL-SH-ECG-015",
+      "kind": "paraphrase",
+      "ids": [
+        "POL-SH-ECG-015",
+        "POL-KS-RESP-019",
+        "POL-OK-LAB-005",
+        "POL-KS-COL-008"
+      ],
+      "scores": [
+        0.7157719150698558,
+        0.5571955289278655,
+        0.5310230136088266,
+        0.5306572036868761
+      ]
+    },
+    {
+      "qid": "ecg-code",
+      "expected": "POL-SH-ECG-015",
+      "kind": "code_only",
+      "ids": [
+        "POL-SH-SPEC-002",
+        "POL-OK-SPEC-012",
+        "POL-SV-ELIG-040",
+        "POL-SV-EM-022"
+      ],
+      "scores": [
+        0.5143148608807129,
+        0.5045951164722056,
+        0.49575223129384655,
+        0.49353755624828
+      ]
+    },
+    {
+      "qid": "awv-two-payer-modifier",
+      "expected": "POL-SH-AWV-009",
+      "kind": "two_payer",
+      "ids": [
+        "POL-SH-AWV-009",
+        "POL-OK-SPEC-012",
+        "POL-SV-EM-022",
+        "POL-OK-PT-021"
+      ],
+      "scores": [
+        0.6705471314409551,
+        0.5773620713256684,
+        0.5763019930686928,
+        0.5671937525842554
+      ]
+    }
+  ]
+}

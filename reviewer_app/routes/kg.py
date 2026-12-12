@@ -37,8 +37,8 @@ TWO THINGS THAT LOOK RIGHT AND ARE NOT
     3. Predicate URIs must be split on BOTH separators. This store's grammar is
        inconsistent: predicates are `.../ontology/hasDiagnosis` (slash) while
        rdf:type objects are `...#Document` (hash). Splitting on '/' alone matched
-       nothing and every edge came back empty -- the bug #88 fixed in the agent
-       tool. SPLIT(..., '[/#]') is correct for either form.
+       nothing and every edge came back empty. SPLIT(..., '[/#]') is correct
+       for either form.
 """
 
 import logging
@@ -48,6 +48,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from config import settings
 from dependencies import get_lakercm_db, get_workspace_client
+from services import offload
 from services.warehouse import warehouse_rows
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,10 @@ EDGE_LABELS = {
 # A one-hop neighbourhood of a claim document is small (single-figure to low
 # tens). The cap is a guard against a pathological node, not a paging boundary.
 MAX_EDGES = 200
+
+# What the panel gets when the graph read fails. Fixed text: the exception
+# (warehouse, SQL or driver detail) goes to the server log only.
+KG_NEIGHBOURHOOD_ERROR = "The knowledge graph could not be read. See the app logs."
 
 # Properties across a whole neighbourhood: a handful of entities with ~5 literals
 # each. Generous, so a rich policy is never silently truncated mid-entity.
@@ -233,8 +238,8 @@ def _kg_table() -> Optional[str]:
     """Fully-qualified triplestore view, or None when the feature is off.
 
     Both the flag AND the schema are required: an enabled panel pointed at an
-    empty schema would issue a query against a half-known name. #88's lesson is
-    that this state has to be explicit rather than inferred from an empty result.
+    empty schema would issue a query against a half-known name. The state has to be
+    explicit rather than inferred from an empty result.
     """
     if not settings.kg_enabled:
         return None
@@ -289,7 +294,9 @@ async def document_neighbourhood(
             "linked": {},
         }
 
-    document = db.get_document_by_id(document_id)
+    # Off the event loop, on offload's DB pool. A full pool raises
+    # offload.Busy: a 503 + Retry-After.
+    document = await offload.run_db(db.get_document_by_id, document_id)
     if not document:
         raise HTTPException(status_code=404, detail="Document not found")
 
@@ -311,8 +318,16 @@ async def document_neighbourhood(
 
     try:
         warehouse_id = settings.get_warehouse_id()
-        rows = warehouse_rows(
-            workspace_client, warehouse_id, _neighbourhood_sql(kg), {"doc": node}
+        # Each read runs on offload's warehouse pool, off the event loop, and
+        # the Lakebase lookup between them (_resolve_documents) on its DB pool.
+        # A full warehouse pool raises offload.Busy, which this advisory panel
+        # answers like any other failure, with its fixed error below.
+        rows = await offload.run_warehouse(
+            warehouse_rows,
+            workspace_client,
+            warehouse_id,
+            _neighbourhood_sql(kg),
+            {"doc": node},
         )
         edges = [
             {
@@ -328,8 +343,12 @@ async def document_neighbourhood(
         # Keyed `edge:neighbour`, the same key the panel gives a spoke, so two
         # entities that share a local name across classes cannot collide.
         linked: dict = {}
-        for r in warehouse_rows(
-            workspace_client, warehouse_id, _linked_sql(kg), {"doc": node}
+        for r in await offload.run_warehouse(
+            warehouse_rows,
+            workspace_client,
+            warehouse_id,
+            _linked_sql(kg),
+            {"doc": node},
         ):
             edge, neighbour, name = (
                 r.get("edge"),
@@ -346,10 +365,13 @@ async def document_neighbourhood(
                 entry["total"], _as_int(r.get("total")), len(entry["documents"])
             )
 
-        resolved = _resolve_documents(
-            db,
-            sorted({d["name"] for e in linked.values() for d in e["documents"]}),
-        )
+        names = sorted({d["name"] for e in linked.values() for d in e["documents"]})
+        try:
+            resolved = await offload.run_db(_resolve_documents, db, names)
+        except offload.Busy:
+            # Advisory, like a failed lookup: listed, not openable.
+            logger.warning("KG linked-document lookup refused: the DB pool is full")
+            resolved = {}
         for entry in linked.values():
             entry["documents"].sort(key=lambda d: d["name"])
             for d in entry["documents"]:
@@ -375,8 +397,12 @@ async def document_neighbourhood(
         # naming it. Without this a spoke reads "diagnosis M54.50" and the reviewer
         # still has to know that M54.50 is low back pain, unspecified.
         details: dict = {}
-        for r in warehouse_rows(
-            workspace_client, warehouse_id, _details_sql(kg), {"doc": node}
+        for r in await offload.run_warehouse(
+            warehouse_rows,
+            workspace_client,
+            warehouse_id,
+            _details_sql(kg),
+            {"doc": node},
         ):
             entity, prop, value = r.get("entity"), r.get("prop"), r.get("value")
             if not entity or not prop:
@@ -401,7 +427,9 @@ async def document_neighbourhood(
         }
     except Exception as e:
         # Advisory panel: a graph that is mid-rebuild, or a warehouse that is
-        # cold, must never break the review page.
+        # cold, must never break the review page. The exception stays in the
+        # server log; the client gets a fixed message, never the exception
+        # text (CodeQL py/stack-trace-exposure).
         logger.warning("KG neighbourhood failed for %s: %s", document_id, e)
         return {
             "available": True,
@@ -411,5 +439,5 @@ async def document_neighbourhood(
             "siblings": [],
             "details": {},
             "linked": {},
-            "error": str(e),
+            "error": KG_NEIGHBOURHOOD_ERROR,
         }

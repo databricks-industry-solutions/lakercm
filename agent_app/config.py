@@ -3,7 +3,7 @@ LakeRCM Agent App — Configuration.
 
 Pydantic Settings for Lakebase endpoint and LLM endpoint. Point lookups read
 Lakebase Postgres (public.* reviewer tables + the lakercm.* synced gold
-tables). The analytics tools read the Reyden (Lakehouse//RT) warehouse through
+tables). The analytics tools read the Lakehouse//RT warehouse through
 the Unity AI Gateway MCP service system.ai.dbsql (dbsql_mcp_warehouse_id).
 """
 
@@ -60,17 +60,16 @@ class Settings(BaseSettings):
     # reasoning behind the shared endpoint.
     agent_llm_use_responses_api: bool = Field(default=True, env="LLM_USE_RESPONSES_API")
 
-    # Payer-policy Vector Search index backing the search_payer_policy retriever
-    # tool. Empty (the default) means the index name is derived as
-    # {catalog}.{schema_name}.payer_policy_index — matching what
-    # scripts/create_vector_index.py provisions. Set explicitly only to point the
-    # agent at a differently-named index.
-    vector_search_index: str = Field(default="", env="LAKERCM_VS_INDEX")
+    # search_payer_policy reads public.policy_chunks on this target's own
+    # Lakebase branch, and nothing else. The Vector Search arm was retired
+    # with its two settings, LAKERCM_POLICY_RETRIEVER and LAKERCM_VS_INDEX:
+    # no field reads them, so an old value can't route a turn to Vector Search
+    # (agent.tools logs a warning when one is still set).
     policy_retrieval_num_results: int = Field(
         default=4, env="LAKERCM_POLICY_NUM_RESULTS"
     )
 
-    # The Reyden (Lakehouse//RT) warehouse the analytics tools pin every
+    # The Lakehouse//RT warehouse the analytics tools pin every
     # system.ai.dbsql MCP call to (`_meta.warehouse_id`). The bundle injects it
     # from the agent's rt-warehouse resource. Empty -> those tools decline.
     dbsql_mcp_warehouse_id: str = Field(default="", env="DBSQL_MCP_WAREHOUSE_ID")
@@ -87,7 +86,7 @@ class Settings(BaseSettings):
     # --- Complexity-tiered model routing (feature-flagged; default OFF) ------
     # Route each conversation to a model+effort tier chosen once at conversation
     # start and pinned. OFF → today's single-endpoint behavior, byte-for-byte.
-    # See agent/routing.py + docs/complexity-tiered-model-routing.md.
+    # See agent/routing.py.
     routing_enabled: bool = Field(default=False, env="LLM_ROUTING_ENABLED")
     # Tier used when the classifier errors/times out or the pin store is
     # unavailable. Emitted with a routing.source trace tag + alerted — a router
@@ -137,6 +136,23 @@ class Settings(BaseSettings):
     effort_low: str = Field(default="low", env="LLM_EFFORT_LOW")
     effort_med: str = Field(default="medium", env="LLM_EFFORT_MED")
     effort_high: str = Field(default="high", env="LLM_EFFORT_HIGH")
+    # Per-tier output cap (max_tokens; max_output_tokens on the responses API)
+    # and per-call timeout for the agent's model calls. Reasoning tokens count
+    # against the same cap, so a high-effort call under a small cap can spend all
+    # of it reasoning and finish with no text (three tier-high turns once ended at
+    # exactly 2,075 output tokens under the old flat 2000). The cap is a ceiling,
+    # so a turn that finishes under it costs the same. LOW gets its own values
+    # only with a dedicated low-tier service, like its effort; an unrouted call
+    # (routing off) gets HIGH's, since it runs at LLM_EFFORT, high by default.
+    # The timeout bounds each read of the streamed response, so it has to cover
+    # the longest silent stretch: a reasoning phase that streams no text.
+    # See routing.tier_llm_limits.
+    agent_max_tokens_low: int = Field(default=2000, env="LLM_MAX_TOKENS_LOW")
+    agent_max_tokens_med: int = Field(default=4000, env="LLM_MAX_TOKENS_MED")
+    agent_max_tokens_high: int = Field(default=8000, env="LLM_MAX_TOKENS_HIGH")
+    agent_llm_timeout_low: float = Field(default=90.0, env="LLM_TIMEOUT_LOW")
+    agent_llm_timeout_med: float = Field(default=120.0, env="LLM_TIMEOUT_MED")
+    agent_llm_timeout_high: float = Field(default=180.0, env="LLM_TIMEOUT_HIGH")
 
     prompt_name: str = Field(default="", env="LAKERCM_PROMPT_NAME")
     champion_alias: str = Field(default="champion", env="LAKERCM_CHAMPION_ALIAS")
@@ -278,7 +294,6 @@ class Settings(BaseSettings):
             ("llm_base_path", "LLM_BASE_PATH"),
             ("agent_llm_effort", "LLM_EFFORT"),
             ("agent_llm_use_responses_api", "LLM_USE_RESPONSES_API"),
-            ("vector_search_index", "LAKERCM_VS_INDEX"),
             ("policy_retrieval_num_results", "LAKERCM_POLICY_NUM_RESULTS"),
             ("dbsql_mcp_warehouse_id", "DBSQL_MCP_WAREHOUSE_ID"),
             ("kg_enabled", "LAKERCM_KG_ENABLED"),
@@ -296,6 +311,12 @@ class Settings(BaseSettings):
             ("effort_low", "LLM_EFFORT_LOW"),
             ("effort_med", "LLM_EFFORT_MED"),
             ("effort_high", "LLM_EFFORT_HIGH"),
+            ("agent_max_tokens_low", "LLM_MAX_TOKENS_LOW"),
+            ("agent_max_tokens_med", "LLM_MAX_TOKENS_MED"),
+            ("agent_max_tokens_high", "LLM_MAX_TOKENS_HIGH"),
+            ("agent_llm_timeout_low", "LLM_TIMEOUT_LOW"),
+            ("agent_llm_timeout_med", "LLM_TIMEOUT_MED"),
+            ("agent_llm_timeout_high", "LLM_TIMEOUT_HIGH"),
             ("prompt_name", "LAKERCM_PROMPT_NAME"),
             ("champion_alias", "LAKERCM_CHAMPION_ALIAS"),
             ("candidate_alias", "LAKERCM_CANDIDATE_ALIAS"),

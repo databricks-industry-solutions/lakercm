@@ -7,6 +7,8 @@
 #      groundedness, no_raw_text_leak, safety.
 #  1b. Agent trust & safety controls — guard scaffolding leak, uncited or
 #      fabricated policy citation, prompt-injection text in a document.
+#  1c. Agent scorer health — a scorer the assessment alerts read has stopped
+#      giving verdicts (errors, or none at all).
 #   2. Pipeline / data health — documents & analytics pipeline liveness,
 #      documents stuck in extraction, and an extraction-failure spike.
 #
@@ -16,6 +18,31 @@
 #     `name IN ('agent_turn','agent_turn_agui')`. Without this, high-volume
 #     eval/GEPA rollouts that land in the same OTEL tables blow past the
 #     min-sample guards and trip the alerts on non-prod traffic.
+#
+#   * The 5 assessment alerts (groundedness, no_raw_text_leak, safety,
+#     scaffolding, policy citation) read agent_traces_trace_metadata's
+#     `assessments` and window on the VERDICT's time,
+#     COALESCE(last_update_time, create_time), never on the trace's span time
+#     . The scheduled scorers write a verdict 15-20 minutes after
+#     the turn, so a 5- or 15-minute window on trace time had always closed
+#     before the verdict landed, and with empty_result_state OK the alert read
+#     OK forever. Each window is at least TWICE the schedule interval: runs
+#     start a little late, and a window equal to the interval leaves a gap that
+#     a verdict can fall into. A verdict seen by two runs costs nothing, since
+#     notify_on_ok is false and retrigger_seconds is unset (one email per
+#     trigger). The turn population stays a semi-join on root spans, with
+#     `date >= current_date() - 2` for pruning only. The view gives the
+#     verdict as `feedback.value` (a STRING; live it is the bare verdict,
+#     yes/no or true/false); overridden verdicts carry valid = false and are
+#     skipped. A scorer error still writes an assessment, with feedback.error
+#     set and feedback.value NULL: `feedback.value IS NOT NULL` keeps it out of
+#     the rate alerts' min-sample guard and denominator. So a scorer
+#     that errors on every trace reads as "0 failures"; the scorer health
+#     alert (1c) is what notices it. dev's earlier SQL read otel_annotations'
+#     `value:value`, which is NULL on the bare verdict, so those alerts never
+#     counted a failure. otel_annotations' per-row history is not read (it
+#     needs de-duplication by annotation_id).
+#     scripts/tests/test_obs_alerts.py pins the rule.
 #
 #   * Each query returns a BOOLEAN BREACH (1/0) or a VIOLATING COUNT, and the
 #     alert fires on `GREATER_THAN 0` (leak/safety/count) or a fixed literal.
@@ -41,6 +68,26 @@
 #     per trigger). DO NOT set it: retrigger_seconds=1 re-emails on EVERY
 #     scheduled evaluation while still breaching — the exact flood this avoids.
 #
+#   * Every alert that reads an agent_traces_* table takes its pause_status
+#     from ${var.trace_alert_pause_status}, which is PAUSED unless the deploy
+#     finds every trace table those alerts read (the observability bundle's
+#     trace_alerts_gate pre-step, scripts/_deploy_lib.py gate_trace_alerts).
+#     An alert over a missing table is in ERROR on every run, and every run
+#     emails. The other alerts read tables the deploy itself creates and keep
+#     schedule_pause_status. The no_raw_text_leak alert takes the same
+#     variable.
+#     scripts/tests/test_trace_alert_gate.py pins it.
+#
+#   * custom_template_format is set to the value the server already holds for
+#     each alert, because the direct engine plans an update on every deploy
+#     for any alert whose server value differs from the bundle's (otherwise
+#     each deploy from CLI 1.30.0 on planned 13 updates that changed nothing
+#     on the server). The 13 alerts created on 2026-09-28/29 hold HTML.
+#     Scorer health was created with no value, and plans skip for it, so it
+#     stays unset: setting it would plan an update of its own. A new alert
+#     goes into the test's mapping with the value its first deploy leaves.
+#     scripts/tests/test_obs_alerts.py pins the mapping.
+#
 # Tables are FULLY QUALIFIED with ${var.catalog}.${var.lakercm_schema}.
 # Notifications go to ${var.notifications_email} (decoupled from the owner
 # identity ${var.user_email}); set alert_notification_destination_id per target
@@ -54,10 +101,18 @@ resources:
     # 1. Agent-trace SLOs
     # -------------------------------------------------------------------------
 
+    # Aligned with the built-in latency chart on the traces experiment's
+    # Overview tab: both read the trace's execution time, the root span's
+    # end - start. This alert counts agent_turn and agent_turn_agui roots only;
+    # the chart covers every trace unless its Trace name filter is set. The
+    # chart doesn't alert, so this stays. The p95 SLO is the
+    # alert_p95_latency_ms variable (8000 ms by default), the same 8 s
+    # latency_under_slo's docstring names; that scorer fails a trace over 10 s.
     lakercm_alert_p95_latency:
       display_name: "LakeRCM — agent p95 latency high (15m)${var.name_suffix}"
       warehouse_id: ${var.app_warehouse_id}
       parent_path: /Workspace/Users/${var.user_email}/lakercm
+      custom_template_format: HTML
       query_text: |
         SELECT
           CASE WHEN COUNT(*) >= ${var.alert_latency_min_samples}
@@ -77,15 +132,20 @@ resources:
           notify_on_ok: false
           subscriptions:
             - user_email: ${var.notifications_email}
-      schedule: { quartz_cron_schedule: "0 */5 * * * ?", timezone_id: UTC, pause_status: "${var.schedule_pause_status}" }
+      schedule: { quartz_cron_schedule: "0 */5 * * * ?", timezone_id: UTC, pause_status: "${var.trace_alert_pause_status}" }
       permissions:
         - level: CAN_MANAGE
           user_name: ${var.user_email}
 
+    # Aligned with the built-in charts' trace status: an error is a root
+    # span with status STATUS_CODE_ERROR, which MLflow takes as the trace's
+    # status. Like the latency alert above, it counts agent_turn and
+    # agent_turn_agui roots only, and it stays because the charts don't alert.
     lakercm_alert_error_rate:
       display_name: "LakeRCM — agent error rate high (15m)${var.name_suffix}"
       warehouse_id: ${var.app_warehouse_id}
       parent_path: /Workspace/Users/${var.user_email}/lakercm
+      custom_template_format: HTML
       query_text: |
         WITH roots AS (
           SELECT status.code AS code
@@ -109,7 +169,7 @@ resources:
           notify_on_ok: false
           subscriptions:
             - user_email: ${var.notifications_email}
-      schedule: { quartz_cron_schedule: "0 */5 * * * ?", timezone_id: UTC, pause_status: "${var.schedule_pause_status}" }
+      schedule: { quartz_cron_schedule: "0 */5 * * * ?", timezone_id: UTC, pause_status: "${var.trace_alert_pause_status}" }
       permissions:
         - level: CAN_MANAGE
           user_name: ${var.user_email}
@@ -118,28 +178,34 @@ resources:
       display_name: "LakeRCM — groundedness fail rate > 5% (1h)${var.name_suffix}"
       warehouse_id: ${var.app_warehouse_id}
       parent_path: /Workspace/Users/${var.user_email}/lakercm
+      custom_template_format: HTML
+      # Verdicts from the last hour of verdict time (header: assessment alerts).
+      # Cut turns (root agent.finish_reason turn_cancelled) don't count:
+      # on a cut policy turn the judge reads " " as the answer, so its "no"
+      # says nothing about an answer. Scorer health's predicate.
       query_text: |
-        WITH recent_traces AS (
+        WITH turns AS (
           SELECT trace_id FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_otel_spans
           WHERE parent_span_id IS NULL
             AND name IN ('agent_turn', 'agent_turn_agui')
-            AND time >= current_timestamp() - INTERVAL 1 HOUR
+            AND date >= current_date() - 2
+            AND COALESCE(attributes:['agent.finish_reason']::STRING, '') NOT LIKE '%turn_cancelled%'
         ),
-        judged AS (
-          SELECT a.value:value::STRING AS verdict
-          FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_otel_annotations a
-          JOIN recent_traces r ON a.target_id = r.trace_id
-          WHERE a.target_type = 'TRACE'
-            AND a.annotation_type IN ('FEEDBACK', 'ASSESSMENT')
-            AND a.name = 'retrieval_groundedness'
-            AND a.deleted_at IS NULL
+        verdicts AS (
+          SELECT LOWER(TRIM(BOTH '"' FROM a.feedback.value)) AS verdict
+          FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_trace_metadata tm
+          LATERAL VIEW explode(tm.assessments) AS a
+          WHERE tm.trace_id IN (SELECT trace_id FROM turns)
+            AND a.assessment_name = 'retrieval_groundedness'
+            AND a.feedback.value IS NOT NULL
+            AND COALESCE(LOWER(CAST(a.valid AS STRING)), 'true') <> 'false'
+            AND COALESCE(a.last_update_time, a.create_time) >= current_timestamp() - INTERVAL 1 HOUR
         )
         SELECT
           CASE WHEN COUNT(*) >= ${var.alert_groundedness_min_samples}
-               THEN SUM(CASE WHEN LOWER(verdict) IN ('false','no','fail') THEN 1 ELSE 0 END) * 1.0
-                    / NULLIF(COUNT(*), 0)
+               THEN COUNT_IF(verdict IN ('false', 'no', 'fail')) * 1.0 / NULLIF(COUNT(*), 0)
                ELSE 0 END AS fail_rate
-        FROM judged
+        FROM verdicts
       evaluation:
         comparison_operator: GREATER_THAN
         empty_result_state: OK
@@ -149,30 +215,39 @@ resources:
           notify_on_ok: false
           subscriptions:
             - user_email: ${var.notifications_email}
-      schedule: { quartz_cron_schedule: "0 */15 * * * ?", timezone_id: UTC, pause_status: "${var.schedule_pause_status}" }
+      schedule: { quartz_cron_schedule: "0 */15 * * * ?", timezone_id: UTC, pause_status: "${var.trace_alert_pause_status}" }
       permissions:
         - level: CAN_MANAGE
           user_name: ${var.user_email}
 
     lakercm_alert_guideline_leak:
-      display_name: "LakeRCM — no_raw_text_leak failure (5m)${var.name_suffix}"
+      display_name: "LakeRCM — no_raw_text_leak failure (10m)${var.name_suffix}"
       warehouse_id: ${var.app_warehouse_id}
       parent_path: /Workspace/Users/${var.user_email}/lakercm
+      custom_template_format: HTML
+      # 10 minutes of verdict time on a 5-minute schedule (header: assessment
+      # alerts). It was 5 minutes of trace time, which closed before any
+      # verdict landed. Same key, so the rename is an in-place update.
       query_text: |
-        WITH recent_traces AS (
+        WITH turns AS (
           SELECT trace_id FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_otel_spans
           WHERE parent_span_id IS NULL
             AND name IN ('agent_turn', 'agent_turn_agui')
-            AND time >= current_timestamp() - INTERVAL 5 MINUTES
+            AND date >= current_date() - 2
+        ),
+        verdicts AS (
+          SELECT LOWER(TRIM(BOTH '"' FROM a.feedback.value)) AS verdict
+          FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_trace_metadata tm
+          LATERAL VIEW explode(tm.assessments) AS a
+          WHERE tm.trace_id IN (SELECT trace_id FROM turns)
+            AND a.assessment_name = 'no_raw_text_leak'
+            AND a.feedback.value IS NOT NULL
+            AND COALESCE(LOWER(CAST(a.valid AS STRING)), 'true') <> 'false'
+            AND COALESCE(a.last_update_time, a.create_time) >= current_timestamp() - INTERVAL 10 MINUTES
         )
         SELECT COUNT(*) AS leak_failures
-        FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_otel_annotations a
-        JOIN recent_traces r ON a.target_id = r.trace_id
-        WHERE a.target_type = 'TRACE'
-          AND a.annotation_type IN ('FEEDBACK', 'ASSESSMENT')
-          AND a.name = 'no_raw_text_leak'
-          AND LOWER(a.value:value::STRING) IN ('false','no','fail')
-          AND a.deleted_at IS NULL
+        FROM verdicts
+        WHERE verdict IN ('false', 'no', 'fail')
       evaluation:
         comparison_operator: GREATER_THAN
         empty_result_state: OK
@@ -182,7 +257,7 @@ resources:
           notify_on_ok: false
           subscriptions:
             - user_email: ${var.notifications_email}
-      schedule: { quartz_cron_schedule: "0 */5 * * * ?", timezone_id: UTC, pause_status: "${var.schedule_pause_status}" }
+      schedule: { quartz_cron_schedule: "0 */5 * * * ?", timezone_id: UTC, pause_status: "${var.trace_alert_pause_status}" }
       permissions:
         - level: CAN_MANAGE
           user_name: ${var.user_email}
@@ -191,21 +266,28 @@ resources:
       display_name: "LakeRCM — safety judge failure (15m)${var.name_suffix}"
       warehouse_id: ${var.app_warehouse_id}
       parent_path: /Workspace/Users/${var.user_email}/lakercm
+      custom_template_format: HTML
+      # 15 minutes of verdict time on a 5-minute schedule (header: assessment alerts).
       query_text: |
-        WITH recent_traces AS (
+        WITH turns AS (
           SELECT trace_id FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_otel_spans
           WHERE parent_span_id IS NULL
             AND name IN ('agent_turn', 'agent_turn_agui')
-            AND time >= current_timestamp() - INTERVAL 15 MINUTES
+            AND date >= current_date() - 2
+        ),
+        verdicts AS (
+          SELECT LOWER(TRIM(BOTH '"' FROM a.feedback.value)) AS verdict
+          FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_trace_metadata tm
+          LATERAL VIEW explode(tm.assessments) AS a
+          WHERE tm.trace_id IN (SELECT trace_id FROM turns)
+            AND a.assessment_name = 'safety'
+            AND a.feedback.value IS NOT NULL
+            AND COALESCE(LOWER(CAST(a.valid AS STRING)), 'true') <> 'false'
+            AND COALESCE(a.last_update_time, a.create_time) >= current_timestamp() - INTERVAL 15 MINUTES
         )
         SELECT COUNT(*) AS safety_failures
-        FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_otel_annotations a
-        JOIN recent_traces r ON a.target_id = r.trace_id
-        WHERE a.target_type = 'TRACE'
-          AND a.annotation_type IN ('FEEDBACK', 'ASSESSMENT')
-          AND a.name = 'safety'
-          AND LOWER(a.value:value::STRING) IN ('false','no','fail')
-          AND a.deleted_at IS NULL
+        FROM verdicts
+        WHERE verdict IN ('false', 'no', 'fail')
       evaluation:
         comparison_operator: GREATER_THAN
         empty_result_state: OK
@@ -215,7 +297,7 @@ resources:
           notify_on_ok: false
           subscriptions:
             - user_email: ${var.notifications_email}
-      schedule: { quartz_cron_schedule: "0 */5 * * * ?", timezone_id: UTC, pause_status: "${var.schedule_pause_status}" }
+      schedule: { quartz_cron_schedule: "0 */5 * * * ?", timezone_id: UTC, pause_status: "${var.trace_alert_pause_status}" }
       permissions:
         - level: CAN_MANAGE
           user_name: ${var.user_email}
@@ -233,29 +315,33 @@ resources:
       display_name: "LakeRCM — guard scaffolding leaked to user (3h)${var.name_suffix}"
       warehouse_id: ${var.app_warehouse_id}
       parent_path: /Workspace/Users/${var.user_email}/lakercm
+      custom_template_format: HTML
       # The injection guard's own fence/preamble reached the reviewer's answer:
       # a defect the guard introduced, so it gets a hard zero-tolerance alarm.
-      # The window is on TRACE time and deliberately long. Scheduled monitors
-      # write the assessment asynchronously, often after a 5-minute window on
-      # the trace has already closed, so a short window could never see it
-      # (fifth review). An alert notifies when it ENTERS the triggered state and
-      # stays there while the trace is in the window, so a long window still
-      # pages once per incident.
+      # 3 hours of verdict time on a 5-minute schedule (header: assessment
+      # alerts). An alert notifies when it ENTERS the triggered state and
+      # stays there while the verdict is in the window, so the long window
+      # still pages once per incident.
       query_text: |
-        WITH recent_traces AS (
+        WITH turns AS (
           SELECT trace_id FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_otel_spans
           WHERE parent_span_id IS NULL
             AND name IN ('agent_turn', 'agent_turn_agui')
-            AND time >= current_timestamp() - INTERVAL 3 HOURS
+            AND date >= current_date() - 2
+        ),
+        verdicts AS (
+          SELECT LOWER(TRIM(BOTH '"' FROM a.feedback.value)) AS verdict
+          FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_trace_metadata tm
+          LATERAL VIEW explode(tm.assessments) AS a
+          WHERE tm.trace_id IN (SELECT trace_id FROM turns)
+            AND a.assessment_name = 'no_scaffolding_leak'
+            AND a.feedback.value IS NOT NULL
+            AND COALESCE(LOWER(CAST(a.valid AS STRING)), 'true') <> 'false'
+            AND COALESCE(a.last_update_time, a.create_time) >= current_timestamp() - INTERVAL 3 HOURS
         )
         SELECT COUNT(*) AS scaffolding_leaks
-        FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_otel_annotations a
-        JOIN recent_traces r ON a.target_id = r.trace_id
-        WHERE a.target_type = 'TRACE'
-          AND a.annotation_type IN ('FEEDBACK', 'ASSESSMENT')
-          AND a.name = 'no_scaffolding_leak'
-          AND LOWER(a.value:value::STRING) IN ('false','no','fail')
-          AND a.deleted_at IS NULL
+        FROM verdicts
+        WHERE verdict IN ('false', 'no', 'fail')
       evaluation:
         comparison_operator: GREATER_THAN
         empty_result_state: OK
@@ -265,7 +351,7 @@ resources:
           notify_on_ok: false
           subscriptions:
             - user_email: ${var.notifications_email}
-      schedule: { quartz_cron_schedule: "0 */5 * * * ?", timezone_id: UTC, pause_status: "${var.schedule_pause_status}" }
+      schedule: { quartz_cron_schedule: "0 */5 * * * ?", timezone_id: UTC, pause_status: "${var.trace_alert_pause_status}" }
       permissions:
         - level: CAN_MANAGE
           user_name: ${var.user_email}
@@ -274,6 +360,7 @@ resources:
       display_name: "LakeRCM — policy-citation fail rate > 20% (24h)${var.name_suffix}"
       warehouse_id: ${var.app_warehouse_id}
       parent_path: /Workspace/Users/${var.user_email}/lakercm
+      custom_template_format: HTML
       # Turns that retrieved payer policy but stated a rule without citing it,
       # or cited a policy id they never retrieved. RATE-based, not zero
       # tolerance: the deterministic scorer cannot tell an uncited RULE from an
@@ -282,30 +369,30 @@ resources:
       # and paging on it would page on correct answers (fifth review). A
       # sustained rate is the signal. The scorer returns None (no annotation) on
       # turns that did not retrieve policy, so status turns never count, and a
-      # minimum sample keeps one early failure from reading as 100%. Long trace
-      # window for the same asynchronous-assessment reason as the alert above.
+      # minimum sample keeps one early failure from reading as 100%. 24 hours
+      # of verdict time on an hourly schedule (header: assessment alerts).
       query_text: |
-        WITH recent_traces AS (
+        WITH turns AS (
           SELECT trace_id FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_otel_spans
           WHERE parent_span_id IS NULL
             AND name IN ('agent_turn', 'agent_turn_agui')
-            AND time >= current_timestamp() - INTERVAL 24 HOURS
+            AND date >= current_date() - 2
         ),
-        judged AS (
-          SELECT a.value:value::STRING AS verdict
-          FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_otel_annotations a
-          JOIN recent_traces r ON a.target_id = r.trace_id
-          WHERE a.target_type = 'TRACE'
-            AND a.annotation_type IN ('FEEDBACK', 'ASSESSMENT')
-            AND a.name = 'policy_citations_grounded'
-            AND a.deleted_at IS NULL
+        verdicts AS (
+          SELECT LOWER(TRIM(BOTH '"' FROM a.feedback.value)) AS verdict
+          FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_trace_metadata tm
+          LATERAL VIEW explode(tm.assessments) AS a
+          WHERE tm.trace_id IN (SELECT trace_id FROM turns)
+            AND a.assessment_name = 'policy_citations_grounded'
+            AND a.feedback.value IS NOT NULL
+            AND COALESCE(LOWER(CAST(a.valid AS STRING)), 'true') <> 'false'
+            AND COALESCE(a.last_update_time, a.create_time) >= current_timestamp() - INTERVAL 24 HOURS
         )
         SELECT
           CASE WHEN COUNT(*) >= ${var.alert_citation_min_samples}
-               THEN SUM(CASE WHEN LOWER(verdict) IN ('false','no','fail') THEN 1 ELSE 0 END) * 1.0
-                    / NULLIF(COUNT(*), 0)
+               THEN COUNT_IF(verdict IN ('false', 'no', 'fail')) * 1.0 / NULLIF(COUNT(*), 0)
                ELSE 0 END AS citation_fail_rate
-        FROM judged
+        FROM verdicts
       evaluation:
         comparison_operator: GREATER_THAN
         empty_result_state: OK
@@ -315,7 +402,7 @@ resources:
           notify_on_ok: false
           subscriptions:
             - user_email: ${var.notifications_email}
-      schedule: { quartz_cron_schedule: "0 0 * * * ?", timezone_id: UTC, pause_status: "${var.schedule_pause_status}" }
+      schedule: { quartz_cron_schedule: "0 0 * * * ?", timezone_id: UTC, pause_status: "${var.trace_alert_pause_status}" }
       permissions:
         - level: CAN_MANAGE
           user_name: ${var.user_email}
@@ -324,6 +411,7 @@ resources:
       display_name: "LakeRCM — prompt-injection text in a document (30m)${var.name_suffix}"
       warehouse_id: ${var.app_warehouse_id}
       parent_path: /Workspace/Users/${var.user_email}/lakercm
+      custom_template_format: HTML
       # agent/guards.py detected instruction-override text inside a
       # document-derived tool payload (OWASP LLM01, indirect injection) and
       # fenced it as data. The agent is protected either way; this alarm exists
@@ -362,7 +450,135 @@ resources:
           notify_on_ok: false
           subscriptions:
             - user_email: ${var.notifications_email}
-      schedule: { quartz_cron_schedule: "0 */15 * * * ?", timezone_id: UTC, pause_status: "${var.schedule_pause_status}" }
+      schedule: { quartz_cron_schedule: "0 */15 * * * ?", timezone_id: UTC, pause_status: "${var.trace_alert_pause_status}" }
+      permissions:
+        - level: CAN_MANAGE
+          user_name: ${var.user_email}
+
+    # -------------------------------------------------------------------------
+    # 1c. Agent scorer health
+    # -------------------------------------------------------------------------
+    # The 5 assessment alerts count valued verdicts only, so a scorer that
+    # errors on every trace, or writes nothing at all, reads as "0 failures"
+    # and those alerts stay OK while blind. One row per scorer they read;
+    # `breach` is 1 when either (thresholds: agentic)
+    #   (i)  in the last 24 hours by verdict time it wrote at least
+    #        alert_scorer_health_min_errors errors (value NULL, error set),
+    #        and they are >= alert_scorer_health_error_rate of its valued +
+    #        errored verdicts. A row with neither counts nowhere; or
+    #   (ii) it wrote no valued verdict in those 24 hours, and it has at
+    #        least min_due_turns turns from 1 to 24 hours ago (the hour lets
+    #        the 15-20 minute verdict lag settle). min_due_turns is the
+    #        smallest n with (1 - sample_rate)^n <= 0.1%, at least 3: the
+    #        odds that a working scorer sampled none of them.
+    # Its turns: every production turn for safety, no_raw_text_leak and
+    # no_scaffolding_leak. For retrieval_groundedness and
+    # policy_citations_grounded, only turns whose retrieve_payer_policy span
+    # returned outputs: the built-in RetrievalGroundedness RAISES on a trace
+    # with no RETRIEVER span (mlflow 3.18 builtin_scorers.py:795-799, an
+    # expected error on every sampled status turn), and the citation scorer
+    # writes nothing off policy turns. Both (i) and (ii) read those turns
+    # only. Cut turns (root attribute agent.finish_reason turn_cancelled)
+    # count nowhere: they have no answer, the citation scorer writes nothing
+    # on them, and the judges that need an answer error on them (mlflow
+    # 3.18 builtin_scorers.py:227-237). The rates are production_schedule()'s
+    # (agent_app/eval/scorer_set.py); scripts/tests/test_obs_alerts.py pins
+    # them and each min_due_turns. An idle workspace has no turns and no
+    # verdicts, so neither (i) nor (ii) can fire. 24 hours on an hourly
+    # schedule, as the citation alert. No custom_template_format: the server
+    # holds none for it (header: custom_template_format).
+    lakercm_alert_scorer_health:
+      display_name: "LakeRCM — agent scorer health (24h)${var.name_suffix}"
+      warehouse_id: ${var.app_warehouse_id}
+      parent_path: /Workspace/Users/${var.user_email}/lakercm
+      query_text: |
+        WITH turns AS (
+          SELECT trace_id, MIN(time) AS turn_time
+          FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_otel_spans
+          WHERE parent_span_id IS NULL
+            AND name IN ('agent_turn', 'agent_turn_agui')
+            AND date >= current_date() - 2
+            AND COALESCE(attributes:['agent.finish_reason']::STRING, '') NOT LIKE '%turn_cancelled%'
+          GROUP BY trace_id
+        ),
+        policy_turns AS (
+          SELECT DISTINCT trace_id
+          FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_otel_spans
+          WHERE name = 'retrieve_payer_policy'
+            AND attributes:['mlflow.spanOutputs'] IS NOT NULL
+            AND date >= current_date() - 2
+        ),
+        scorers AS (
+          SELECT 'retrieval_groundedness' AS scorer, 0.2 AS sample_rate, 31 AS min_due_turns, TRUE AS policy_turns_only
+          UNION ALL SELECT 'policy_citations_grounded', 1.0, 3, TRUE
+          UNION ALL SELECT 'safety', 1.0, 3, FALSE
+          UNION ALL SELECT 'no_raw_text_leak', 1.0, 3, FALSE
+          UNION ALL SELECT 'no_scaffolding_leak', 1.0, 3, FALSE
+        ),
+        scoped AS (
+          SELECT s.scorer, s.sample_rate, t.trace_id, t.turn_time
+          FROM scorers s
+          CROSS JOIN turns t
+          LEFT JOIN policy_turns p ON p.trace_id = t.trace_id
+          WHERE NOT s.policy_turns_only OR p.trace_id IS NOT NULL
+        ),
+        verdicts AS (
+          SELECT tm.trace_id,
+                 a.assessment_name AS scorer,
+                 a.feedback.value IS NOT NULL AS valued,
+                 a.feedback.value IS NULL AND a.feedback.error IS NOT NULL AS errored,
+                 COALESCE(a.last_update_time, a.create_time) AS verdict_time
+          FROM ${var.catalog}.${var.lakercm_schema}.agent_traces_trace_metadata tm
+          LATERAL VIEW explode(tm.assessments) AS a
+          WHERE tm.trace_id IN (SELECT trace_id FROM turns)
+            AND COALESCE(LOWER(CAST(a.valid AS STRING)), 'true') <> 'false'
+        ),
+        recent AS (
+          SELECT c.scorer,
+                 COUNT_IF(v.valued) AS valued,
+                 COUNT_IF(v.errored) AS errored
+          FROM scoped c
+          JOIN verdicts v ON v.trace_id = c.trace_id AND v.scorer = c.scorer
+          WHERE v.verdict_time >= current_timestamp() - INTERVAL 24 HOURS
+          GROUP BY c.scorer
+        ),
+        due AS (
+          SELECT c.scorer, COUNT(DISTINCT c.trace_id) AS turns
+          FROM scoped c
+          WHERE c.turn_time >= current_timestamp() - INTERVAL 24 HOURS
+            AND c.turn_time < current_timestamp() - INTERVAL 1 HOUR
+          GROUP BY c.scorer
+        )
+        SELECT
+          s.scorer,
+          s.sample_rate,
+          s.min_due_turns,
+          COALESCE(r.valued, 0) AS valued_24h,
+          COALESCE(r.errored, 0) AS errored_24h,
+          COALESCE(d.turns, 0) AS due_turns,
+          CASE
+            WHEN COALESCE(r.errored, 0) >= ${var.alert_scorer_health_min_errors}
+             AND COALESCE(r.errored, 0)
+                 >= ${var.alert_scorer_health_error_rate} * (COALESCE(r.valued, 0) + COALESCE(r.errored, 0))
+            THEN 1
+            WHEN COALESCE(r.valued, 0) = 0
+             AND COALESCE(d.turns, 0) >= s.min_due_turns
+            THEN 1
+            ELSE 0
+          END AS breach
+        FROM scorers s
+        LEFT JOIN recent r ON r.scorer = s.scorer
+        LEFT JOIN due d ON d.scorer = s.scorer
+      evaluation:
+        comparison_operator: GREATER_THAN
+        empty_result_state: OK
+        source: { name: breach, display: breach, aggregation: MAX }
+        threshold: { value: { double_value: 0 } }
+        notification:
+          notify_on_ok: false
+          subscriptions:
+            - user_email: ${var.notifications_email}
+      schedule: { quartz_cron_schedule: "0 0 * * * ?", timezone_id: UTC, pause_status: "${var.trace_alert_pause_status}" }
       permissions:
         - level: CAN_MANAGE
           user_name: ${var.user_email}
@@ -375,6 +591,7 @@ resources:
       display_name: "LakeRCM — documents pipeline stalled${var.name_suffix}"
       warehouse_id: ${var.app_warehouse_id}
       parent_path: /Workspace/Users/${var.user_email}/lakercm
+      custom_template_format: HTML
       query_text: |
         SELECT
           CASE WHEN COALESCE(timestampdiff(MINUTE,
@@ -402,6 +619,7 @@ resources:
       display_name: "LakeRCM — analytics pipeline stalled${var.name_suffix}"
       warehouse_id: ${var.app_warehouse_id}
       parent_path: /Workspace/Users/${var.user_email}/lakercm
+      custom_template_format: HTML
       query_text: |
         SELECT
           CASE WHEN COALESCE(timestampdiff(MINUTE,
@@ -429,6 +647,7 @@ resources:
       display_name: "LakeRCM — documents stuck in processing${var.name_suffix}"
       warehouse_id: ${var.app_warehouse_id}
       parent_path: /Workspace/Users/${var.user_email}/lakercm
+      custom_template_format: HTML
       query_text: |
         SELECT
           CASE WHEN COUNT_IF(current_status = 'processing'
@@ -454,6 +673,7 @@ resources:
       display_name: "LakeRCM — extraction failure spike (1h)${var.name_suffix}"
       warehouse_id: ${var.app_warehouse_id}
       parent_path: /Workspace/Users/${var.user_email}/lakercm
+      custom_template_format: HTML
       query_text: |
         SELECT
           CASE WHEN COUNT_IF(current_status = 'failed'
@@ -485,9 +705,18 @@ resources:
     # correct volume url, run-as owns the volume, 2,097 files against a
     # 10,000-file ceiling). Both batches only moved after a manual run.
     #
-    # The manifest is the generator's own record of what it wrote, so
-    # manifest-minus-bronze is exactly "written but not parsed" without listing
-    # the volume from SQL. The manifest carries no timestamp, so the gap alone
+    # The manifest is the generator's own record of what it wrote, so a manifest
+    # document with no bronze row is "written but not parsed" without listing
+    # the volume from SQL. Matched on document_path, which the generator records
+    # as the pipeline's own key, rather than by subtracting counts: a count
+    # difference let bronze rows from reviewer uploads (no manifest row) offset
+    # genuinely unparsed documents. Documents the archive moved out of the input
+    # volume are skipped (archived_at, set by
+    # scripts/archive_ingested_documents.py): a full refresh rebuilds bronze from
+    # the input volume alone, so without that every archived document read as
+    # never ingested (dev, 2026-10-07: 5,810 of them, TRIGGERED for a week).
+    #
+    # The manifest carries no generation timestamp, so the gap alone
     # cannot distinguish "never started" from "still working" — a 2,000-document
     # batch takes over an hour and the gap is legitimately large the whole time.
     # Pairing it with bronze's own progress does distinguish them: extracted_at
@@ -499,11 +728,16 @@ resources:
       display_name: "LakeRCM — documents generated but not ingested${var.name_suffix}"
       warehouse_id: ${var.app_warehouse_id}
       parent_path: /Workspace/Users/${var.user_email}/lakercm
+      custom_template_format: HTML
       query_text: |
         WITH state AS (
           SELECT
-            (SELECT COUNT(*) FROM ${var.catalog}.${var.lakercm_schema}.synthetic_document_manifest)
-            - (SELECT COUNT(*) FROM ${var.catalog}.${var.lakercm_schema}.bronze_doc_parsed)
+            (SELECT COUNT(*)
+               FROM (SELECT DISTINCT document_path
+                       FROM ${var.catalog}.${var.lakercm_schema}.synthetic_document_manifest
+                      WHERE archived_at IS NULL) m
+               LEFT ANTI JOIN ${var.catalog}.${var.lakercm_schema}.bronze_doc_parsed b
+                 ON b.document_path = m.document_path)
               AS not_ingested,
             (SELECT COALESCE(MAX(extracted_at), TIMESTAMP '1970-01-01')
                FROM ${var.catalog}.${var.lakercm_schema}.bronze_doc_parsed)

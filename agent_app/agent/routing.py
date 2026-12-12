@@ -338,6 +338,49 @@ def tier_to_endpoint_effort(tier: str) -> Tuple[Optional[str], str]:
     return ep, _blend_safe(ep, eff)
 
 
+# Fallbacks when a setting is missing or not a positive number. They match
+# config.py's defaults: a broken value can't take a tier back to the flat 2000
+# cap that made tier-high turns finish with no text.
+_DEFAULT_LIMITS = {"low": (2000, 90.0), "med": (4000, 120.0), "high": (8000, 180.0)}
+
+
+def _positive(value, fallback, cast):
+    try:
+        number = cast(value)
+    except (TypeError, ValueError):
+        return fallback
+    return number if number > 0 else fallback
+
+
+def tier_llm_limits(tier: Optional[str]) -> Tuple[int, float]:
+    """(max_tokens, timeout_s) for one agent model call at `tier`.
+
+    Resolves the tier the way tier_to_endpoint_effort does: LOW has its own
+    values only with a dedicated low-tier service, otherwise MED's, so a
+    shared graph never has two caps. None (routing off, or a turn whose tier
+    didn't resolve) runs at settings.agent_llm_effort, high by default, so it
+    gets HIGH's values. A larger cap costs nothing on a turn that finishes
+    under it.
+    """
+    if tier is None:
+        key = "high"
+    else:
+        tier = _valid_tier(tier)
+        if tier == "high":
+            key = "high"
+        elif tier == "low" and getattr(settings, "llm_endpoint_low", ""):
+            key = "low"
+        else:
+            key = "med"
+    cap, timeout_s = _DEFAULT_LIMITS[key]
+    return (
+        _positive(getattr(settings, f"agent_max_tokens_{key}", cap), cap, int),
+        _positive(
+            getattr(settings, f"agent_llm_timeout_{key}", timeout_s), timeout_s, float
+        ),
+    )
+
+
 # --- Store-backed pin (thread → tier) ----------------------------------------
 # get_store() RAISES on failure (only its .setup() is guarded internally), so
 # every helper wraps it. On any Store failure we classify-and-use without
@@ -430,8 +473,10 @@ def pin_tier(thread_id: str, tier: str) -> None:
 # inside it — the same contextvar pattern as tools.set_active_document_id, which
 # exists because values set before the graph are visible to code inside it
 # (including sync tools LangChain runs in an executor thread, which copies the
-# context). It cannot be state: ag_ui_langgraph 0.0.35 filters STATE_SNAPSHOT
-# down to {messages, tools}, so a custom state field never reaches the browser.
+# context). The client learns the tier from the routing_marker event, not from
+# state. (An older note here said ag_ui_langgraph 0.0.35 filters STATE_SNAPSHOT
+# down to {messages, tools}. With AgentState it keeps the graph's output-schema
+# keys instead, so state fields do reach the browser.)
 _routing_decision: contextvars.ContextVar[Optional[Tuple[str, str]]] = (
     contextvars.ContextVar("_routing_decision", default=None)
 )

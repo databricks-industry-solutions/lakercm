@@ -155,7 +155,7 @@ class KGTraversalTest(unittest.TestCase):
                 "_get_workspace_client",
                 return_value=types.SimpleNamespace(config=_FakeConfig()),
             ),
-            mock.patch.object(tools, "_REYDEN_POLL_SECONDS", 0.0),
+            mock.patch.object(tools, "_RT_POLL_SECONDS", 0.0),
             mock.patch.object(tools, "_span", lambda name: contextlib.nullcontext()),
             mock.patch.dict(os.environ, {"MLFLOW_TRACING_SQL_WAREHOUSE_ID": "std-wh"}),
         ]
@@ -215,9 +215,9 @@ class KGTraversalTest(unittest.TestCase):
         """The gate is the flag alone, but the tool also needs a schema.
 
         So this pair is reachable and was invisible: the tool registers, the model
-        happily calls it, and every call returns unavailable. #88 shipped exactly
-        this class of dark failure (both env vars missing), which is why the
-        reason string has to name the missing variable.
+        happily calls it, and every call returns unavailable. An earlier release
+        shipped exactly this class of dark failure (both env vars missing), which
+        is why the reason string has to name the missing variable.
         """
         tools.settings.kg_enabled = True
         tools.settings.kg_schema = ""
@@ -395,8 +395,9 @@ class KGTraversalTest(unittest.TestCase):
         # Verify the start was passed as a literal, not text
         self.assertTrue(len(http.bodies) > 0)
         query = http.bodies[0]["json"]["params"]["arguments"]["query"]
-        # The query should contain the escaped version
-        self.assertIn("'o''brien.pdf'", query)
+        # The query should contain the escaped version. Not 'o''brien.pdf':
+        # the engine reads that as two literals, obrien.pdf.
+        self.assertIn("'o\\'brien.pdf'", query)
 
     def test_limit_clamped(self):
         """Limits are clamped to valid range."""
@@ -419,7 +420,7 @@ class KGTraversalTest(unittest.TestCase):
         self.assertIn("LIMIT 200", query)
 
     def test_graceful_degradation_no_warehouse(self):
-        """Unavailable Reyden warehouse returns degradation message."""
+        """Unavailable RT warehouse returns degradation message."""
         tools.settings.dbsql_mcp_warehouse_id = ""
         result = tools.traverse_claims_graph(
             path="hasDiagnosis", start="doc1", limit=25

@@ -30,6 +30,21 @@ import './ReviewNotes.css'
 
 const AUTOSAVE_MS = 1200
 
+// Every save of a document's notes, from any mount of this pane, takes the next
+// number in that document's sequence. Module scope, because the detail page
+// remounts the pane on every move: a retry queued by an earlier visit has to see
+// the saves a later visit sent. A delayed retry goes out only if its save is
+// still that document's latest, so it can never land over a newer one.
+const saveSeqByDocument = new Map()
+
+const sendSave = (documentId, text) => {
+  const seq = (saveSeqByDocument.get(documentId) || 0) + 1
+  saveSeqByDocument.set(documentId, seq)
+  return { seq, promise: saveDocumentNotes(documentId, text) }
+}
+
+const isLatestSave = (documentId, seq) => saveSeqByDocument.get(documentId) === seq
+
 const PLACEHOLDER = `What did you check, and against what?
 
 - Markdown works: **bold**, lists, \`codes\`
@@ -53,14 +68,48 @@ function ReviewNotes({ documentId, appendRequest = null }) {
   const latest = useRef('')
   const loadedFor = useRef(null)
   const appliedAppendId = useRef(null)
+  // Unsaved work is tracked by revision, not by the debounce timer: `rev` counts
+  // local changes (edits and appends), and `savedRev` is the last one the server
+  // confirmed. They differ while an edit waits for its debounce, while its save
+  // is in flight, and after a save failed, and in all three the buffer is the
+  // only copy of the reviewer's text.
+  const rev = useRef(0)
+  const savedRev = useRef(0)
+  const saving = useRef(null) // {rev, seq, promise} of the latest save in flight, for the leave-save
+  // Bumped when a save starts and when it settles. A reload whose GET overlapped
+  // either may hold text from before the save, so it is dropped.
+  const writes = useRef(0)
+  const loadGen = useRef(0)
+  // Bumped per document, so a save for the document being left that settles
+  // later cannot touch the next one's state.
+  const epoch = useRef(0)
 
   const flush = useCallback(
     (value) => {
       if (!documentId) return
+      const sentRev = rev.current
+      const sentEpoch = epoch.current
       setStatus('saving')
-      saveDocumentNotes(documentId, value)
-        .then(() => setStatus('saved'))
-        .catch(() => setStatus('error'))
+      writes.current += 1
+      const { seq, promise } = sendSave(documentId, value)
+      saving.current = { rev: sentRev, seq, promise }
+      const settled = () => {
+        if (epoch.current !== sentEpoch) return false
+        writes.current += 1
+        if (saving.current?.promise === promise) saving.current = null
+        return true
+      }
+      promise.then(
+        () => {
+          if (!settled()) return
+          savedRev.current = Math.max(savedRev.current, sentRev)
+          setStatus('saved')
+        },
+        () => {
+          // A newer save that already succeeded covers this text too.
+          if (settled() && savedRev.current < sentRev) setStatus('error')
+        }
+      )
     },
     [documentId]
   )
@@ -68,21 +117,32 @@ function ReviewNotes({ documentId, appendRequest = null }) {
   const schedule = useCallback(
     (value) => {
       latest.current = value
+      rev.current += 1
       if (timer.current) clearTimeout(timer.current)
-      timer.current = setTimeout(() => flush(value), AUTOSAVE_MS)
+      timer.current = setTimeout(() => {
+        timer.current = null
+        flush(value)
+      }, AUTOSAVE_MS)
     },
     [flush]
   )
 
   const load = useCallback(() => {
     if (!documentId) return
+    const gen = ++loadGen.current
+    const writesAtStart = writes.current
     getDocumentNotes(documentId)
       .then((r) => {
         const loaded = r?.note_text || ''
-        // Never clobber unsaved local edits with a reload: if what we have
-        // locally differs from the server AND a save is still pending, the local
-        // copy is the newer one.
-        if (timer.current) return
+        // A newer load (another focus, or the next document) supersedes this one.
+        if (gen !== loadGen.current) return
+        // Never clobber unsaved local text with a reload: pending, in flight or
+        // failed, the local copy is the newer one.
+        if (rev.current !== savedRev.current) return
+        // A save started or settled during this GET: the response may predate
+        // it, and showing it would put older text under the next edit. (One still
+        // in flight is caught above: its revision isn't confirmed yet.)
+        if (writes.current !== writesAtStart) return
         setText(loaded)
         latest.current = loaded
         loadedFor.current = documentId
@@ -108,19 +168,37 @@ function ReviewNotes({ documentId, appendRequest = null }) {
     schedule(next)
   }, [appendRequest, schedule])
 
-  // Load on document change, and flush anything pending before switching away so
+  // Load on document change, and save anything unsaved before switching away so
   // a verdict-then-next-document keystroke sequence cannot lose the last edit.
   useEffect(() => {
     setText('')
     setStatus('idle')
     latest.current = ''
+    epoch.current += 1
+    savedRev.current = rev.current
+    saving.current = null
     load()
     return () => {
       if (timer.current) {
         clearTimeout(timer.current)
         timer.current = null
-        if (documentId) saveDocumentNotes(documentId, latest.current).catch(() => {})
       }
+      if (!documentId || rev.current === savedRev.current) return
+      const value = latest.current
+      const inFlight = saving.current
+      if (inFlight && inFlight.rev === rev.current) {
+        // This text is already on its way: send it again only if that save
+        // fails, and only if no newer save of this document went out meanwhile
+        // (from a later visit, say), or the retry would overwrite it.
+        inFlight.promise.catch(() => {
+          if (isLatestSave(documentId, inFlight.seq)) {
+            sendSave(documentId, value).promise.catch(() => {})
+          }
+        })
+        return
+      }
+      // A pending edit, or one whose save failed.
+      sendSave(documentId, value).promise.catch(() => {})
     }
   }, [documentId, load])
 

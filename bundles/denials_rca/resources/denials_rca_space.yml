@@ -1,0 +1,29 @@
+# Genie space over the denials RCA reader objects: the two metric views, the
+# three reference views and the two secure views that
+# scripts/denials_rca_sql.py defines (the five trusted functions are reached
+# through the space's example SQLs, not registered).
+#
+# A space queries AS THE ASKER. Account users hold USE_SCHEMA on the schema
+# and SELECT or EXECUTE per object, granted by create_denials_rca_layer.py
+# right after each CREATE, so every asker can run what it registers.
+#
+# title/description must stay byte-identical to SPACE_TITLE/SPACE_DESCRIPTION
+# in scripts/denials_rca_space_content.py; the genie_verify post-step asserts
+# this. The title carries var.name_suffix, as the main space's does (dev and
+# prod share a workspace). file_path is read VERBATIM; the genie_render
+# pre-step writes catalog/schema into it.
+#
+# parent_path is the deployer's home, NOT /Shared, for the same reason as
+# bundles/genie: everyone gets access through the explicit `users -> CAN_RUN`
+# grant below.
+resources:
+  genie_spaces:
+    denials_rca_space:
+      title: "LakeRCM Denials & Root Cause${var.name_suffix}"
+      description: "Ask why claims are denied and what to do about it: denial rates and dollars by payer, CARC and RARC reason, service line, department, provider and place of service; first-pass yield; appeals, overturns and write-offs; what changed between two periods and why; and open denials you can still overturn with the documentation on file. Synthetic 835-style remittance data for five fictional payers, from October 2025 through yesterday, refreshed daily (all dates UTC)."
+      warehouse_id: ${var.genie_warehouse_id}
+      parent_path: /Workspace/Users/${var.user_email}/lakercm/genie
+      file_path: ../denials_rca.geniespace.json
+      permissions:
+        - level: CAN_RUN
+          group_name: users

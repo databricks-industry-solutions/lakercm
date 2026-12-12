@@ -41,10 +41,21 @@ def _resolve_experiment_id() -> str:
     traverse path-based experiments."""
     if not str(mlflow.get_tracking_uri()).startswith("databricks"):
         mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
-    if settings.mlflow_experiment_id:
+    if str(settings.mlflow_experiment_id or "").isdigit():
         return settings.mlflow_experiment_id
-    mlflow.set_experiment(settings.mlflow_experiment_name)
-    exp = mlflow.get_experiment_by_name(settings.mlflow_experiment_name)
+    return _existing_experiment_id(settings.mlflow_experiment_name)
+
+
+def _existing_experiment_id(name: str) -> str:
+    """The id of an experiment that exists. Never creates one: the
+    bundles create the linked experiments, and an experiment created here by
+    name would be unlinked and block the bundle's create."""
+    exp = mlflow.get_experiment_by_name(name)
+    if exp is None:
+        raise RuntimeError(
+            f"MLflow experiment {name} doesn't exist; the mlflow bundle (or "
+            "bundles/slots/mlflow on a slot) creates it"
+        )
     return exp.experiment_id
 
 
@@ -84,9 +95,7 @@ def register_scorers(experiment_path: str | None = None) -> None:
     ``settings.mlflow_experiment_id``.
     """
     if experiment_path:
-        mlflow.set_experiment(experiment_path)
-        exp = mlflow.get_experiment_by_name(experiment_path)
-        experiment_id = exp.experiment_id
+        experiment_id = _existing_experiment_id(experiment_path)
     else:
         experiment_id = _resolve_experiment_id()
 

@@ -1,0 +1,30 @@
+{
+  "about": "The exact bytes /api/copilotkit sends when the agent stream is cut mid-turn (N36): the upstream events forwarded as they came, the durability frame the relay adds after RUN_STARTED, then the relay RUN_ERROR (routes/chat.py stream_upstream, _run_error_frame). reviewer_app/tests/test_agent_relay_transport_errors.py checks that the relay sends them for these upstream events and a RemoteProtocolError, and close_fails for the same events plus an unterminated tail when the relay client then fails to close (the tail is dropped, never sent before the RUN_ERROR); src/api/chatApi.transport.test.jsx feeds them to the real @ag-ui/client HttpAgent and to both chat surfaces. A JSON string, so the trailing blank line survives the end-of-file-fixer hook.",
+  "upstream": [
+    {
+      "type": "RUN_STARTED",
+      "threadId": "conv-1",
+      "runId": "run-1"
+    },
+    {
+      "type": "TEXT_MESSAGE_START",
+      "messageId": "m1",
+      "role": "assistant"
+    },
+    {
+      "type": "TEXT_MESSAGE_CONTENT",
+      "messageId": "m1",
+      "delta": "There are 12 documents"
+    }
+  ],
+  "cut": "RemoteProtocolError",
+  "code": "agent_stream_cut",
+  "partial_text": "There are 12 documents",
+  "browser": "data: {\"type\": \"RUN_STARTED\", \"threadId\": \"conv-1\", \"runId\": \"run-1\"}\n\ndata: {\"type\": \"CUSTOM\", \"name\": \"conversation_durability\", \"value\": {\"state\": \"durable\", \"reason\": null}}\n\ndata: {\"type\": \"TEXT_MESSAGE_START\", \"messageId\": \"m1\", \"role\": \"assistant\"}\n\ndata: {\"type\": \"TEXT_MESSAGE_CONTENT\", \"messageId\": \"m1\", \"delta\": \"There are 12 documents\"}\n\ndata: {\"type\": \"RUN_ERROR\", \"message\": \"The assistant stopped before finishing. See the app logs.\", \"code\": \"agent_stream_cut\"}\n\n",
+  "close_fails": {
+    "tail": "data: {\"type\": \"TEXT_MESSAGE_END\", \"messageId\": \"m1\"}",
+    "cut": "CloseError",
+    "code": "agent_stream_cut",
+    "browser": "data: {\"type\": \"RUN_STARTED\", \"threadId\": \"conv-1\", \"runId\": \"run-1\"}\n\ndata: {\"type\": \"CUSTOM\", \"name\": \"conversation_durability\", \"value\": {\"state\": \"durable\", \"reason\": null}}\n\ndata: {\"type\": \"TEXT_MESSAGE_START\", \"messageId\": \"m1\", \"role\": \"assistant\"}\n\ndata: {\"type\": \"TEXT_MESSAGE_CONTENT\", \"messageId\": \"m1\", \"delta\": \"There are 12 documents\"}\n\ndata: {\"type\": \"RUN_ERROR\", \"message\": \"The assistant stopped before finishing. See the app logs.\", \"code\": \"agent_stream_cut\"}\n\n"
+  }
+}

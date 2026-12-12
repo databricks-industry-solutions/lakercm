@@ -1,18 +1,77 @@
 # =============================================================================
 # LakeRCM synthetic documents (synthetic_data/)
 # =============================================================================
-# Manual trigger only: nothing schedules it. Each run writes `count` fictional
-# PDFs into the documents input volume and adds a ground-truth row per document
-# to <catalog>.<schema>.synthetic_document_manifest.
+# A DAILY batch that keeps the demo supplied with fresh documents, and ingests
+# its own files. Each run writes up to 20 fictional PDFs into the documents
+# input volume, adds a ground-truth row per document to
+# <catalog>.<schema>.synthetic_document_manifest, then runs
+# lakercm-documents-refresh (pipeline -> analytics + chunks) on them.
 #
-# It does NOT trigger the documents pipeline itself. The file-arrival trigger on
-# lakercm-documents-refresh owns ingestion: it fires ~90s after generation stops
-# writing (a whole run debounces into one pipeline update), then chains
-# analytics. Decoupling here is what makes a generation TIMEOUT harmless — the
-# files that landed are still picked up by file-arrival, whereas the old
-# end-of-run start_update was skipped entirely when the job was killed, and its
-# blocking wait was a large part of the job's wall-clock.
+# The values are the generator's own: no count, review_share, mix or seed is
+# passed, so the notebook's count (20), docgen.DEFAULT_REVIEW_SHARE and
+# docgen.DEFAULT_MIX apply, with a new time-based seed per run. A run-now can
+# still override count and review_share (the e2e does).
+#
+# Why a run_job_task and not a trigger: file events never arrive in this
+# workspace, so the file-arrival trigger lakercm-documents-refresh has on
+# every target doesn't fire on the generator's files. The ingest task is the
+# generator's own ingest on every target. It runs ALL_DONE, so a run that wrote
+# some documents and then failed still ingests the files that landed. It needs
+# lakercm-documents-refresh to queue (queue.enabled) and to define the
+# trigger_source job parameter.
+#
+# The schedule is a cost-gating periodic job (an LLM call per document, then a
+# pipeline update), so it follows schedule_pause_status like the other crons:
+# PAUSED on dev, UNPAUSED on prod. A run-now works on either target.
+#
+# Growth is bounded by a cumulative cap (synthetic_cap), not an age-out: a run
+# writes at most cap minus the synthetic documents that already exist, and
+# nothing at the cap (see synthetic_data/corpus.py).
+#
+# The same daily run also probes the agent's model destinations
+# (destination_probe): a model retires on a date, not at a deploy, so CD's
+# probe after each ai_gateway deploy can't be the only one. It's independent of
+# the documents tasks, with no depends_on either way, so a probe FAIL can't
+# hold back generation and a failed generation can't skip the probe.
+#
+# The synthetic EHR comes first (ehr_generate): FHIR R4
+# NDJSON into the ehr_input volume, plus synthetic_ehr_manifest and
+# synthetic_ehr_pathways. The first run builds the population, later runs an
+# increment from gold's state, and until the gold EHR tables exist a
+# run after the population writes nothing and succeeds. generate runs after it
+# ALL_DONE, so an EHR failure never holds back the documents; ehr_generate has
+# its own failure alert, because the run then ends SUCCESS_WITH_FAILURES.
+# ehr_generate reads no count or review_share: a run-now's notebook_params for
+# the documents (the e2e's) don't reach it, because it declares no widget of
+# either name.
+#
+# ehr_refresh runs between the two: one update of
+# lakercm-ehr-pipeline-<target> (bronze_ehr_fhir and the silver_ehr_* views),
+# found by name at run time, so the batch just written is ingested. It runs
+# ALL_DONE after ehr_generate (a failed or empty generation still refreshes
+# whatever landed), and generate runs ALL_DONE after it, so the documents
+# still never wait on the EHR.
 # =============================================================================
+
+variables:
+  synthetic_cap:
+    description: "Most synthetic documents the generator job writes in all, counted by file name across the manifest (archived rows included), the input volume and the archive volume. At the cap a run writes nothing, succeeds and says so. 'off' disables it: dev, where the end-to-end test runs this job and a cap would one day stop it. Every other target takes the default, about 150 days of the daily batch."
+    default: "3000"
+  ehr_population:
+    description: "Patients in the synthetic EHR's first batch (the population, written once per environment)."
+    default: "1000"
+  ehr_population_seed:
+    description: "Seed of the synthetic EHR population, so every environment's population is the same draw for the same run date."
+    default: "20261210"
+  ehr_daily_encounters:
+    description: "Encounters in each synthetic EHR increment (one per run after the population)."
+    default: "15"
+  ehr_daily_new_patients:
+    description: "New patients in each synthetic EHR increment, each with a new-patient visit."
+    default: "3"
+  ehr_cap:
+    description: "Most synthetic EHR encounters the generator writes in all, counted from synthetic_ehr_manifest (never by listing the volume). At the cap a run writes nothing and succeeds. 'off' disables it: dev, like synthetic_cap. At 15 a day after the population, 60000 is about 10 years."
+    default: "60000"
 
 resources:
   jobs:
@@ -20,23 +79,142 @@ resources:
       name: lakercm-generate-synthetic-documents${var.name_suffix}
       # Generation makes one LLM narrative call per document, so a large
       # count is long-running; the manifest is flushed in batches so a timeout
-      # here never orphans PDFs (bounded to one unflushed batch).
+      # here never orphans PDFs (bounded to one unflushed batch). The ingest
+      # task's time counts against this too.
       timeout_seconds: 14400
+      schedule:
+        # 06:00 New York time, before the working day, so the demo opens on
+        # documents from the last day.
+        quartz_cron_expression: "0 0 6 * * ?"
+        timezone_id: "America/New_York"
+        pause_status: "${var.schedule_pause_status}"
       tasks:
+        - task_key: ehr_generate
+          notebook_task:
+            notebook_path: ../../../synthetic_data/generate_ehr.py
+            source: WORKSPACE
+            base_parameters:
+              catalog: ${var.catalog}
+              schema: ${var.lakercm_schema}
+              output_path: ${var.ehr_input_volume_path}fhir/
+              population: ${var.ehr_population}
+              population_seed: ${var.ehr_population_seed}
+              encounters: ${var.ehr_daily_encounters}
+              new_patients: ${var.ehr_daily_new_patients}
+              cap: ${var.ehr_cap}
+              # No seed: each increment is a new batch.
+          # Its own alert: generate runs ALL_DONE after it, so an EHR failure
+          # alone ends the run SUCCESS_WITH_FAILURES, which the job-level
+          # on_failure doesn't email.
+          email_notifications:
+            on_failure:
+              - ${var.notifications_email}
+        - task_key: ehr_refresh
+          depends_on:
+            - task_key: ehr_generate
+          # ALL_DONE: refresh whatever landed, even when generation failed
+          # part way or wrote nothing (at the cap, or the no-op run before
+          # the EHR gold tables exist).
+          run_if: ALL_DONE
+          # One update of the EHR pipeline, found by NAME, not by a bundle
+          # lookup (the deploy's pre-check validates this bundle before the
+          # pipelines bundle creates the pipeline). It must be the only pipeline
+          # of that name writing to this catalog and schema. An update already
+          # running is waited out, then a new one starts. FAILED, CANCELED or the
+          # timeout fails the task. It runs as the job's identity: the
+          # deployer, which owns the pipeline.
+          spark_python_task:
+            python_file: ../../../scripts/run_pipeline_by_name.py
+            parameters:
+              - --name
+              - ${var.ehr_pipeline_name}
+              - --catalog
+              - ${var.catalog}
+              - --schema
+              - ${var.lakercm_schema}
+              - --wait
+              - --timeout
+              - "1800"
+          environment_key: ehr_refresh
+          # Its own alert, like ehr_generate's: generate runs ALL_DONE after
+          # it, so a failed refresh alone ends the run SUCCESS_WITH_FAILURES.
+          email_notifications:
+            on_failure:
+              - ${var.notifications_email}
         - task_key: generate
+          depends_on:
+            - task_key: ehr_refresh
+          # ALL_DONE: the documents never wait on the EHR's success. In legacy
+          # mode (every target today) generate reads nothing from the EHR.
+          run_if: ALL_DONE
           notebook_task:
             notebook_path: ../../../synthetic_data/generate_documents.py
             source: WORKSPACE
             base_parameters:
               catalog: ${var.catalog}
               schema: ${var.lakercm_schema}
-              count: "20"
-              review_share: "0.3"
               model_endpoint: ${var.synthetic_data_model}
               output_path: ${var.documents_input_volume_path}
-              # No pipeline_id: ingestion is owned by the file-arrival trigger on
-              # lakercm-documents-refresh (blank => the notebook skips its own
-              # trigger+wait). See the header note.
+              archive_path: /Volumes/${var.catalog}/${var.lakercm_schema}/${var.documents_archive_volume_name}/
+              cap: ${var.synthetic_cap}
+              # No count, review_share, mix or seed: the generator's defaults
+              # and a new batch each run (see the header note). No
+              # pipeline_id: the ingest task below owns ingestion.
+          # Its own alert, as well as the job's: ingest runs ALL_DONE, so when
+          # generate fails and ingest succeeds the run ends
+          # SUCCESS_WITH_FAILURES, which the job-level on_failure below counts
+          # as a success and never emails. When both fail, both alerts send.
+          email_notifications:
+            on_failure:
+              - ${var.notifications_email}
+        - task_key: ingest
+          depends_on:
+            - task_key: generate
+          # ALL_DONE: ingest whatever landed, even when generation failed part
+          # way (a timeout, or a flush that raised), or wrote nothing at the cap.
+          run_if: ALL_DONE
+          run_job_task:
+            job_id: ${resources.jobs.lakercm_documents_refresh.id}
+            job_parameters:
+              trigger_source: generator
+        - task_key: destination_probe
+          # One direct call to every model the target's deployed model services
+          # route to (arms and fallbacks), each through its own system.ai
+          # service (scripts/probe_tier_destinations.py). It runs as
+          # the job's identity: no run_as, so the owner, which is the deployer
+          # that deployed this bundle. The catalog and schema are passed
+          # because job compute has no `bundle summary`; they're the ai_gateway
+          # bundle's (its services' parent is the same pair). A FAIL exits 1.
+          # This task is a leaf, so that fails the run and the job's own
+          # on_failure below emails; a WARN alone (429, 5xx, timeout) doesn't.
+          spark_python_task:
+            python_file: ../../../scripts/probe_tier_destinations.py
+            parameters:
+              - --deployed
+              - ${bundle.target}
+              - --catalog
+              - ${var.catalog}
+              - --schema
+              - ${var.lakercm_schema}
+          environment_key: destination_probe
+      environments:
+        - environment_key: destination_probe
+          spec:
+            environment_version: "4"
+            # The probe's client is the agent's (openai); databricks-sdk is the
+            # agent's pin and has ai_gateway (model services); pyyaml reads
+            # the bundle source for the services to probe.
+            dependencies:
+              - openai==3.55.1
+              - databricks-sdk==0.138.0
+              - pyyaml==6.0.3
+        - environment_key: ehr_refresh
+          spec:
+            environment_version: "4"
+            # The repo's SDK pin (pipelines.list_pipelines / start_update /
+            # get_update). scripts/_pipeline_run.py needs nothing else.
+            dependencies:
+              - databricks-sdk==0.138.0
       max_concurrent_runs: 1
       email_notifications:
         on_failure:
@@ -44,3 +222,12 @@ resources:
       permissions:
         - level: CAN_MANAGE
           user_name: ${var.user_email}
+
+targets:
+  dev:
+    variables:
+      # Off on dev: the end-to-end test generates through this job on dev, and dev's
+      # corpus is already past any cap that suits prod.
+      synthetic_cap: "off"
+      # Off on dev too: the e2e runs this job on every deploy.
+      ehr_cap: "off"

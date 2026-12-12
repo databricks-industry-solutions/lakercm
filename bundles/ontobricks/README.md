@@ -21,8 +21,8 @@ entrypoint is added on top:
   - the `ontobricks_source` **pre-step** in `scripts/deploy_all.py` (before
     `bundle validate`/`summary`, because the app's `source_code_path` points
     into that fetched tree), and
-  - a **CI step** before `bundle validate` (`.github/workflows/ci.yml`),
-    mirroring the Genie render step.
+  - a step to run yourself before a standalone `bundle validate`, mirroring
+    the Genie render step.
 
 `build/` is in `.gitignore`; `git ls-files build/` must stay empty.
 
@@ -41,7 +41,7 @@ group is kept **on purpose** (`fastmcp` lives there; `combined_app.py` imports
 it to mount `/mcp`).
 
 **Warehouse:** the **standard** SQL warehouse (`app_warehouse_name`), never the
-read-only Reyden (Lakehouse//RT) one — OntoBricks builds run DDL/COPY/
+read-only Lakehouse//RT one — OntoBricks builds run DDL/COPY/
 materialization (AGENTS.md forbids DDL/DML/GRANT on RT).
 
 ## Deploy

@@ -29,6 +29,9 @@ function ToolCallCard({ toolCall, traceId, workspaceHost, experimentId }) {
   const [now, setNow] = useState(() => Date.now())
 
   const isRunning = toolCall.status === 'running'
+  // In flight when its turn failed: not spinning, not done, and not
+  // red, since the tool itself may not have failed.
+  const isStopped = toolCall.status === 'stopped'
 
   // Live ticker — only runs while the tool is in flight. Updates every
   // 100ms so the user gets a visible "this is working" affordance.
@@ -74,11 +77,19 @@ function ToolCallCard({ toolCall, traceId, workspaceHost, experimentId }) {
       : null
 
   return (
-    <div className={`tool-card ${isRunning ? 'tool-card--running' : 'tool-card--done'}`}>
+    <div
+      className={`tool-card ${
+        isRunning ? 'tool-card--running' : isStopped ? 'tool-card--stopped' : 'tool-card--done'
+      }`}
+    >
       <button className="tool-card__header" onClick={() => setExpanded(!expanded)}>
         <span className="tool-card__indicator">
           {isRunning ? (
             <span className="tool-card__spinner" />
+          ) : isStopped ? (
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+              <rect x="6" y="6" width="12" height="12" rx="2" />
+            </svg>
           ) : (
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
               <polyline points="20 6 9 17 4 12" />
@@ -86,6 +97,7 @@ function ToolCallCard({ toolCall, traceId, workspaceHost, experimentId }) {
           )}
         </span>
         <span className="tool-card__label">{label}</span>
+        {isStopped && <span className="tool-card__state">Stopped</span>}
         {durationLabel && <span className="tool-card__duration">{durationLabel}</span>}
         <span className={`tool-card__chevron ${expanded ? 'tool-card__chevron--open' : ''}`}>
           &#9662;

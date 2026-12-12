@@ -1,2 +1,7 @@
-# LakeRCM code owners
+# LakeRCM code owners, for the published copy of this project.
+#
+# The development repository keeps its own owners in .github/CODEOWNERS, which
+# GitHub reads before this file, so this one applies only where that file is
+# absent: release archives leave .github/ out.
+
 *       @makhoul-cassis

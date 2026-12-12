@@ -55,7 +55,9 @@ async def transcribe(
             status_code=403, detail="Transcription requires an authenticated user"
         )
 
-    data = await audio.read()
+    # Read one byte past the cap, never the whole body: an oversized upload is
+    # refused without holding all of it in memory.
+    data = await audio.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise HTTPException(status_code=413, detail="Audio chunk too large")
     if data[:4] != b"RIFF":

@@ -212,13 +212,24 @@ resources:
         - level: CAN_MANAGE
           user_name: ${var.user_email}
 
-    # The single file-arrival-driven ingest job: documents pipeline, then
-    # analytics chained after it. One trigger drives both, so there is NO cron
-    # anywhere in the ingest path (the standalone 5-min analytics cron is gone).
-    # Uses ingest_trigger_pause_status (UNPAUSED on dev AND prod), NOT
+    # The one ingest path: the documents pipeline, then analytics and the
+    # chunk load chained after it. Every way a document arrives runs this job,
+    # and nothing starts the pipeline alone:
+    #   - an upload through the reviewer app runs it (routes/documents.py);
+    #   - the reviewer app's ingest poll runs it for files that arrive any other
+    #     way, a generator run or a raw `databricks fs cp` drop
+    #     (reviewer_app/services/ingest_poll.py);
+    #   - the file_arrival trigger below runs it where file events work. They
+    #     never fire in this workspace, so the two above carry correctness
+    #     here.
+    # There is NO cron anywhere in the ingest path. The trigger uses
+    # ingest_trigger_pause_status (UNPAUSED on every target), NOT
     # schedule_pause_status, so dev processes drops exactly like prod while the
     # cost-gating periodic crons stay paused in dev.
     lakercm_documents_refresh:
+      # The apps bundle looks the id up for the reviewer app by
+      # ${var.documents_refresh_job_name}, whose default is this same string
+      # (scripts/tests/test_documents_refresh_trigger.py keeps them equal).
       name: lakercm-documents-refresh${var.name_suffix}
       tasks:
         - task_key: refresh
@@ -273,6 +284,20 @@ resources:
               lakebase_project_id: ${var.lakebase_project_id}
               lakebase_branch_id: ${var.lakebase_branch_id}
               lakebase_endpoint_id: ${var.lakebase_endpoint_id}
+              # For the loader's prep-hole check: a document THIS run
+              # parsed (bronze extracted_at at or after this start less 120 s)
+              # with no chunk row, which the loader's re-prep (widget
+              # max_repairs, default 20) couldn't repair either, fails the
+              # task. Older holes are re-prepped, counted and named in every
+              # run's output but never fail one.
+              run_started_ms: "{{job.start_time.timestamp_ms}}"
+              # For the loader's bronze-drop check: the files in the
+              # volume the pipeline reads (the same variable as its
+              # documents_input_volume_path) that have no bronze row are
+              # counted and named, after a refresh that succeeded only. Report
+              # only, never a failure.
+              documents_input: ${var.documents_input_volume_path}
+              refresh_result: "{{tasks.refresh.result_state}}"
               # NO pg_user. It named the reviewer SP, because migration 000034
               # grants it the INSERT/UPDATE/DELETE the per-document replace needs
               # -- but this job runs as the DEPLOYER SP, and the Lakebase
@@ -283,25 +308,42 @@ resources:
               # name a role the run-as principal is a MEMBER of.
           max_retries: 2
           min_retry_interval_millis: 120000
-      # File-arrival trigger: fires ~90s after files stop landing in the input
-      # volume (external/bulk drops + a finished generation run debounce into a
-      # single update; each new file resets the timer). The reviewer app's
-      # per-upload pipelines.start_update() still covers the instant single-doc
-      # path. wait_after_last_change_seconds MUST be > 60 -- the Jobs API rejects
-      # anything lower with "Invalid trigger waitAfterLastChangeSeconds".
+      # Who started a run: upload, poll, generator (via run_job_task) or, by
+      # default, trigger (file arrival, or a run-now with no parameters). No task
+      # reads it; it's for the run history.
+      parameters:
+        - name: trigger_source
+          default: trigger
+      # The same trigger on every target, so it lives here and no target sets
+      # one. wait_after_last_change_seconds MUST be > 60: the Jobs API rejects
+      # anything lower ("Invalid trigger waitAfterLastChangeSeconds").
       trigger:
         pause_status: "${var.ingest_trigger_pause_status}"
         file_arrival:
           url: ${var.documents_input_volume_path}
           min_time_between_triggers_seconds: 60
           wait_after_last_change_seconds: 90
+      # One run at a time, and a run asked for meanwhile WAITS instead of being
+      # skipped. An upload, a poll tick or a generator's run_job_task can all
+      # land during an active run, which may have listed the volume before
+      # their file arrived; each needs its follow-up run to execute.
       max_concurrent_runs: 1
+      queue:
+        enabled: true
       email_notifications:
         on_failure:
           - ${var.notifications_email}
+      # The reviewer app's SP may start (and cancel) runs: uploads and the
+      # ingest poll call run_now. It lives in this block, which the jobs bundle
+      # sets on every deploy, and not in an app job resource: CD deploys jobs
+      # before apps (scripts/bundle_registry.py), and a slot's apps bundle
+      # would grant its own SP on dev's job. Same pattern as the documents
+      # pipeline's CAN_RUN (pipelines/resources/documents_pipeline.yml).
       permissions:
         - level: CAN_MANAGE
           user_name: ${var.user_email}
+        - level: CAN_MANAGE_RUN
+          service_principal_name: ${var.reviewer_sp_client_id}
 
     # Analytics pipeline as a MANUAL, on-demand job (no schedule, no trigger).
     # The event-driven refresh is chained into lakercm_documents_refresh above

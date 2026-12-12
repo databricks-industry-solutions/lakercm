@@ -1,15 +1,37 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
-import MessageBubble from '../MessageBubble/MessageBubble'
+import MessageBubble, {
+  ChatErrorLiveRegion,
+  chatErrorAnnouncement,
+  focusAfterTurn,
+  hasPartialAnswer,
+  retryButtonOf,
+  withChatError,
+} from '../MessageBubble/MessageBubble'
 import MicButton from '../MicButton/MicButton'
 import AgentTierSelector, {
   readStoredTier,
   storeTier,
   tierToWire,
 } from '../AgentTierSelector/AgentTierSelector'
+import ConversationDurabilityNotice from '../ConversationDurabilityNotice/ConversationDurabilityNotice'
+import { reportConversationDurability } from '../ConversationDurabilityNotice/conversationDurabilityStore'
 import { useLiveTranscription } from '../../hooks/useLiveTranscription'
 import { streamReviewerAgent } from '../../api/chatApi'
 import { recordDocumentProposal, setProposalDisposition } from '../../api/lakeRcmApi'
 import './ReviewerAssistantPane.css'
+
+// A turn that sends nothing for this long is stopped. Longer than the
+// relay's own limit on a silent agent (reviewer_app/config.py
+// agent_stream_read_timeout_s, 210 s by default), so the relay reports a
+// silent agent first. Reset on every AG-UI event, including the ones the
+// adapter yields nothing for. CHAT_EXCEPTION_TEXT: something on this page
+// threw mid-turn. /chat (ChatInterface.jsx) has the same limit and texts;
+// chatTimeout.test.jsx pins both, so keep them equal.
+const CHAT_IDLE_MS = 240_000
+const CHAT_TIMEOUT_TEXT =
+  'The chat service sent nothing for 4 minutes, so the answer was stopped. Try again, or see the app logs.'
+const CHAT_EXCEPTION_TEXT =
+  'This page hit an error, so the answer was stopped. Try again, or reload the page.'
 
 // The in-document assistant: the same LakeRCM assistant, embedded in the
 // reviewer pane and scoped to the open document. It can PROPOSE extraction
@@ -133,6 +155,9 @@ export default function ReviewerAssistantPane({
   const [input, setInput] = useState('')
   const [isLoading, setIsLoading] = useState(false)
   const [streamingId, setStreamingId] = useState(null)
+  // The live region's text: set when a turn's error arrives, cleared when the
+  // next turn starts (see ChatInterface).
+  const [errorAnnouncement, setErrorAnnouncement] = useState('')
   const abortRef = useRef(null)
   const messagesEndRef = useRef(null)
 
@@ -175,6 +200,10 @@ export default function ReviewerAssistantPane({
   const preMicTextRef = useRef('')
   const micUnavailable = currentUser?.transcription_available === false
   const inputRef = useRef(null)
+  // The turn in flight: its bubble and how it ended, read when it ends (see
+  // the effect after handleRetry).
+  const turnFocusRef = useRef(null)
+  const rootRef = useRef(null)
 
   const micValue = useMemo(
     () =>
@@ -351,29 +380,69 @@ export default function ReviewerAssistantPane({
     setInput('')
     setIsLoading(true)
     setStreamingId(asstId)
+    turnFocusRef.current = { id: asstId, errored: false }
+    setErrorAnnouncement('')
     onActivityChange?.({ busy: true, tool: null })
 
     const controller = new AbortController()
     abortRef.current = controller
 
+    let full = ''
+    const tools = []
+    // Whether the turn ended on an error: a call still in flight then shows
+    // Stopped rather than done.
+    let errored = false
+    // The same limit as /chat, with its own flag (see ChatInterface): its abort
+    // is told apart from the pane closing. Abort first, then mark. armIdle is
+    // also the stream's activity callback; once the turn is over, a late event
+    // can't start it again.
+    let timedOut = false
+    let turnOver = false
+    let idleTimer
+    const armIdle = () => {
+      if (turnOver) return
+      clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, CHAT_IDLE_MS)
+    }
+    const markStopped = (text) => {
+      errored = true
+      const ended = tools.map((t) => (t.status === 'running' ? { ...t, status: 'stopped' } : t))
+      setErrorAnnouncement(chatErrorAnnouncement(text, hasPartialAnswer(full, tools)))
+      updateItem(asstId, (m) => withChatError({ ...m, tool_calls: ended }, text, messageText))
+    }
     try {
-      let full = ''
-      const tools = []
+      armIdle()
       for await (const ev of streamReviewerAgent(
         convIdRef.current,
         messageText,
         documentId,
         controller.signal,
-        tierToWire(tier)
+        tierToWire(tier),
+        armIdle
       )) {
         if (controller.signal.aborted) break
-        if (ev.type === 'token') {
+        armIdle()
+        if (ev.type === 'message_start') {
+          // A new paragraph for the turn's next model message (see ChatInterface).
+          if (full && !full.endsWith('\n')) full += '\n\n'
+        } else if (ev.type === 'token') {
           full += ev.content
           updateItem(asstId, (m) => ({ ...m, content: full }))
         } else if (ev.type === 'tool_call') {
           tools.push({ ...ev, status: ev.status || 'running', startedAt: Date.now() })
           updateItem(asstId, (m) => ({ ...m, tool_calls: [...tools] }))
           onActivityChange?.({ busy: true, tool: ev.tool || null })
+        } else if (ev.type === 'tool_args') {
+          // The call's arguments, for the card's Input. It is still running,
+          // so the strip keeps naming it.
+          const idx = tools.findIndex((t) => t.run_id === ev.run_id)
+          if (idx !== -1) {
+            tools[idx] = { ...tools[idx], input: ev.input }
+            updateItem(asstId, (m) => ({ ...m, tool_calls: [...tools] }))
+          }
         } else if (ev.type === 'tool_result') {
           let idx = -1
           if (ev.run_id) idx = tools.findIndex((t) => t.run_id === ev.run_id)
@@ -403,16 +472,34 @@ export default function ReviewerAssistantPane({
           // invisible whenever the pane is closed -- and the decision the tier
           // affects is made over there.
           onActivityChange?.({ busy: true, tool: null, tier: ev.tier, tierSource: ev.source })
+        } else if (ev.type === 'durability') {
+          // Whether conversations are being saved; drives the notice under the
+          // header.
+          reportConversationDurability(ev)
         } else if (ev.type === 'error') {
-          updateItem(asstId, (m) => ({
-            ...m,
-            content: ev.content || 'Sorry, something went wrong. Try again.',
-            error: true,
-            retry_text: messageText,
-          }))
+          // Text or tool cards already shown stay, marked incomplete, with the
+          // error under them; an empty bubble shows the error.
+          const text = ev.content || 'Sorry, something went wrong. Try again.'
+          errored = true
+          setErrorAnnouncement(chatErrorAnnouncement(text, hasPartialAnswer(full, tools)))
+          updateItem(asstId, (m) => withChatError(m, text, messageText))
         } else if (ev.type === 'done') {
+          // A call whose result never arrived must not spin after the turn.
+          if (tools.some((t) => t.status === 'running')) {
+            tools.forEach((t, i) => {
+              if (t.status === 'running') {
+                tools[i] = { ...t, status: errored ? 'stopped' : 'completed' }
+              }
+            })
+            updateItem(asstId, (m) => ({ ...m, tool_calls: [...tools] }))
+          }
           break
         }
+      }
+      // Stopped by the limit: the loop has ended, so nothing lands after this.
+      if (timedOut) {
+        markStopped(CHAT_TIMEOUT_TEXT)
+        return
       }
       updateItem(asstId, (m) => {
         if (!m.content?.trim() && (!m.tool_calls || m.tool_calls.length === 0)) {
@@ -420,20 +507,18 @@ export default function ReviewerAssistantPane({
         }
         return m
       })
-    } catch (err) {
-      if (!controller.signal.aborted) {
-        updateItem(asstId, (m) =>
-          m.content?.trim()
-            ? m
-            : {
-                ...m,
-                content: 'Unable to reach the assistant. Please try again.',
-                error: true,
-                retry_text: messageText,
-              }
-        )
+    } catch {
+      // The pane closing: silent, as before.
+      if (!controller.signal.aborted || timedOut) {
+        // Something threw while the turn was shown: stop the stream first,
+        // then mark the bubble like any error.
+        controller.abort()
+        markStopped(timedOut ? CHAT_TIMEOUT_TEXT : CHAT_EXCEPTION_TEXT)
       }
     } finally {
+      turnOver = true
+      clearTimeout(idleTimer)
+      if (turnFocusRef.current?.id === asstId) turnFocusRef.current.errored = errored
       setIsLoading(false)
       setStreamingId(null)
       abortRef.current = null
@@ -443,6 +528,24 @@ export default function ReviewerAssistantPane({
       onActivityChange?.({ busy: false, tool: null })
     }
   }
+
+  // Try again resends the question as a new turn. The old bubble keeps what it
+  // shows but loses its button, so one failed turn can't be sent twice.
+  const handleRetry = (it) => {
+    if (isLoading) return
+    updateItem(it.id, (m) => ({ ...m, retry_text: null }))
+    handleSend(it.retry_text)
+  }
+
+  // When a turn ends, focus goes to the new bubble's Try again if it ended in
+  // error, else the composer, only if the turn lost focus (see
+  // ChatInterface). Never on mount: the ref is empty until a send.
+  useEffect(() => {
+    const turn = turnFocusRef.current
+    if (isLoading || !turn) return
+    turnFocusRef.current = null
+    focusAfterTurn(inputRef.current, turn.errored ? retryButtonOf(rootRef.current, turn.id) : null)
+  }, [isLoading])
 
   const handleKeyDown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -456,7 +559,8 @@ export default function ReviewerAssistantPane({
   const isEmpty = items.length === 0
 
   return (
-    <aside className="reviewer-assistant" aria-label="In-document assistant">
+    <aside className="reviewer-assistant" aria-label="In-document assistant" ref={rootRef}>
+      <ChatErrorLiveRegion text={errorAnnouncement} />
       {/* Drag to widen. The handle lives on the drawer's left edge but the width
           itself is owned by DocumentDetailPage, which writes --assistant-width —
           the drawer's own width AND the page's right gutter both already read
@@ -479,6 +583,8 @@ export default function ReviewerAssistantPane({
           ✕
         </button>
       </div>
+
+      <ConversationDurabilityNotice variant="pane" />
 
       {/* Replaces the Assistant/Notepad tab strip: the notepad is gone, so a
           two-tab control with one tab left would be chrome for nothing. The space
@@ -528,11 +634,7 @@ export default function ReviewerAssistantPane({
                       isStreaming={streamingId === it.id}
                       workspaceHost={currentUser?.workspace_host}
                       experimentId={currentUser?.experiment_id}
-                      onRetry={
-                        it.error && it.retry_text
-                          ? () => handleSend(it.retry_text)
-                          : undefined
-                      }
+                      onRetry={it.error && it.retry_text ? () => handleRetry(it) : undefined}
                     />
                   )
                 )}
@@ -557,7 +659,7 @@ export default function ReviewerAssistantPane({
               {micSupported && !micUnavailable && (
                 <MicButton
                   isRecording={isRecording}
-                  onClick={handleMicToggle}
+                  onToggle={handleMicToggle}
                   disabled={isLoading}
                   // Same title precedence as ChatInterface: a transcription error
                   // belongs on the control that produced it, not swallowed.

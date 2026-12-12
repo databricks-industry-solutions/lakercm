@@ -65,11 +65,9 @@ def _get_auth_token() -> str:
 
 
 _oauth_token = _get_auth_token()
-print(
-    f"Token acquired: {_oauth_token[:20]}...{_oauth_token[-10:]}"
-    if _oauth_token
-    else "WARNING: No token!"
-)
+# Say whether a token was found, never any part of it (CodeQL
+# py/clear-text-logging-sensitive-data): notebook output is saved and shared.
+print("Token acquired." if _oauth_token else "WARNING: No token!")
 
 mlflow.set_experiment(f"/Users/{user_name}/lakercm-agent-eval")
 print(f"Agent App URL: {AGENT_APP_URL}")

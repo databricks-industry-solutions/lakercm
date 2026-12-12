@@ -1,0 +1,159 @@
+{
+  "_source": "N29 step 0: live system.ai.dbsql structuredContent from dev (lakercm_rt_warehouse_dev), execute_sql, 2026-12-09T23:11:52Z (runs n29-step0-raw.json). Only manifest.arrow_schema (a base64 Arrow schema blob) is removed. Counts are synthetic data.",
+  "rows": {
+    "statement_id": "00000001-e66a-4815-ab91-954d908f2906",
+    "status": {
+      "state": "SUCCEEDED"
+    },
+    "manifest": {
+      "format": "JSON_ARRAY",
+      "schema": {
+        "column_count": 8,
+        "columns": [
+          {
+            "name": "n",
+            "type_text": "BIGINT",
+            "type_name": "LONG",
+            "position": 0,
+            "type_json": "\"long\"",
+            "nullable": true
+          },
+          {
+            "name": "nothing",
+            "type_text": "STRING",
+            "type_name": "STRING",
+            "position": 1,
+            "type_json": "\"string\"",
+            "nullable": true
+          },
+          {
+            "name": "dec",
+            "type_text": "DECIMAL(10,2)",
+            "type_name": "DECIMAL",
+            "position": 2,
+            "type_precision": 10,
+            "type_scale": 2,
+            "type_json": "\"decimal(10,2)\"",
+            "nullable": true
+          },
+          {
+            "name": "ratio",
+            "type_text": "DOUBLE",
+            "type_name": "DOUBLE",
+            "position": 3,
+            "type_json": "\"double\"",
+            "nullable": true
+          },
+          {
+            "name": "flag",
+            "type_text": "BOOLEAN",
+            "type_name": "BOOLEAN",
+            "position": 4,
+            "type_json": "\"boolean\"",
+            "nullable": true
+          },
+          {
+            "name": "d",
+            "type_text": "DATE",
+            "type_name": "DATE",
+            "position": 5,
+            "type_json": "\"date\"",
+            "nullable": true
+          },
+          {
+            "name": "ts",
+            "type_text": "TIMESTAMP",
+            "type_name": "TIMESTAMP",
+            "position": 6,
+            "type_json": "\"timestamp\"",
+            "nullable": true
+          },
+          {
+            "name": "s",
+            "type_text": "STRING",
+            "type_name": "STRING",
+            "position": 7,
+            "type_json": "\"string\"",
+            "nullable": true
+          }
+        ]
+      },
+      "total_chunk_count": 1,
+      "chunks": [
+        {
+          "chunk_index": 0,
+          "row_offset": 0,
+          "row_count": 1
+        }
+      ],
+      "total_row_count": 1,
+      "truncated": false
+    },
+    "result": {
+      "chunk_index": 0,
+      "row_offset": 0,
+      "row_count": 1,
+      "data_array": [
+        {
+          "values": [
+            {
+              "string_value": "3972"
+            },
+            {
+              "null_value": "NULL_VALUE"
+            },
+            {
+              "string_value": "1.50"
+            },
+            {
+              "string_value": "0.25"
+            },
+            {
+              "string_value": "true"
+            },
+            {
+              "string_value": "2026-12-09"
+            },
+            {
+              "string_value": "2026-12-09T01:02:03.000Z"
+            },
+            {
+              "string_value": "x"
+            }
+          ]
+        }
+      ]
+    },
+    "truncated": false,
+    "total_row_count": 1,
+    "returned_row_count": 1
+  },
+  "zero_rows": {
+    "statement_id": "00000001-b6a6-4e75-8287-4f63b17ec5ac",
+    "status": {
+      "state": "SUCCEEDED"
+    },
+    "manifest": {
+      "format": "JSON_ARRAY",
+      "schema": {
+        "column_count": 1,
+        "columns": [
+          {
+            "name": "n",
+            "type_text": "BIGINT",
+            "type_name": "LONG",
+            "position": 0,
+            "type_json": "\"long\"",
+            "nullable": true
+          }
+        ]
+      },
+      "total_chunk_count": 0,
+      "total_row_count": 0,
+      "truncated": false
+    },
+    "result": {},
+    "truncated": false,
+    "total_row_count": 0
+  }
+}

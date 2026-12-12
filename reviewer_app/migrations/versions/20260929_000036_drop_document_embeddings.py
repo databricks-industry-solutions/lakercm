@@ -19,10 +19,10 @@ WHY THIS IS SAFE TO DROP RATHER THAN DEPRECATE (checked live, 2026-09-29):
     So this retires dead code, not a working index. Its contents were in any case
     100% derived from gold_extraction_labels_sync and re-computable.
 
-WHAT ELSE GOES WITH IT (same commit):
+WHAT ELSE GOES WITH IT:
     jobs/embed_documents.py and the `lakercm_embed_documents` job block, whose
     `0 0/30 * * * ?` schedule was the LAST polling cron in the document path.
-    ad2c018 moved ingest to file-arrival triggers; the chunk loader rides that
+    Ingest moved to file-arrival triggers; the chunk loader rides that
     same trigger as a task on lakercm_documents_refresh. After this, the whole
     path is event-driven end to end.
 

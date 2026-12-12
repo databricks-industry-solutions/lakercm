@@ -188,6 +188,18 @@ class ReviewRoutingToolTests(unittest.TestCase):
         )
         self.assertIn("missing_member_id", out["review_reasons_note"])
 
+    def test_a_short_list_still_reports_the_whole_bucket(self):
+        # Live on dev the agent answered "25 documents are pending" from a
+        # page of 25 while 982 were: the reply called the page size "count".
+        out = json.loads(tools.get_documents_by_status(status="pending", limit=1))
+        self.assertEqual((out["total"], out["listed"]), (3, 1))
+        self.assertNotIn("count", out)
+        self.assertNotIn("total_in_status", out["documents"][0])
+
+    def test_an_empty_bucket_totals_zero(self):
+        out = json.loads(tools.get_documents_by_status(status="failed"))
+        self.assertEqual((out["total"], out["listed"], out["documents"]), (0, 0, []))
+
     def test_document_details_say_why_it_waits(self):
         doc = json.loads(tools.get_document_details("note"))
         self.assertIs(doc["is_automated"], False)
@@ -201,7 +213,7 @@ class ReviewRoutingToolTests(unittest.TestCase):
     def test_tools_work_before_the_synced_table_has_review_reasons(self):
         _DB_HOLDER["db"] = DuckLakebase(with_reasons=False)
         out = json.loads(tools.get_documents_by_status(status="pending"))
-        self.assertEqual(out["count"], 3)
+        self.assertEqual((out["total"], out["listed"]), (3, 3))
         self.assertTrue(all(d["review_reasons"] is None for d in out["documents"]))
         doc = json.loads(tools.get_document_details("eob"))
         self.assertIsNone(doc["review_reasons"])
@@ -230,7 +242,7 @@ class ReviewRoutingUnderTheDevSchemaTests(ReviewRoutingToolTests):
     def test_tools_work_before_the_synced_table_has_review_reasons(self):
         _DB_HOLDER["db"] = DuckLakebase(with_reasons=False, schema=self.SCHEMA)
         out = json.loads(tools.get_documents_by_status(status="pending"))
-        self.assertEqual(out["count"], 3)
+        self.assertEqual((out["total"], out["listed"]), (3, 3))
         self.assertTrue(all(d["review_reasons"] is None for d in out["documents"]))
 
 

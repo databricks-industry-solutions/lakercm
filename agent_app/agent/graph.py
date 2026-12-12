@@ -19,7 +19,11 @@ from agent.llm import build_chat_openai
 from agent.state import AgentState
 from agent.tools import get_all_tools
 from config import settings
-from services.checkpointer import get_async_checkpointer, get_checkpointer
+from services.checkpointer import (
+    get_checkpointer,
+    get_ready_async_checkpointer,
+    hold_for_lakebase,
+)
 from services.store import get_store
 
 logger = logging.getLogger(__name__)
@@ -45,7 +49,9 @@ class PromptResolution:
     template: str
     name: str
     version: int
-    alias_used: str  # "champion" | "candidate" | "explicit_version" | "inline_fallback"
+    # "champion" | "candidate" | "explicit_version" | "inline_fallback", or the
+    # legacy alias ("production") when only it loads at cold start.
+    alias_used: str
 
 
 def _prompt_name() -> str:
@@ -159,68 +165,40 @@ def _load_alias(alias: str) -> PromptResolution | None:
         return None
 
 
-def _register_default_and_alias(alias: str) -> PromptResolution:
-    """Register the inline default and point `alias` at the new version."""
-    prompt = mlflow.genai.register_prompt(
-        name=PROMPT_NAME,
-        template=DEFAULT_SYSTEM_PROMPT_TEMPLATE,
-        commit_message="initial registration from graph.py",
-    )
-    mlflow.genai.set_prompt_alias(name=PROMPT_NAME, alias=alias, version=prompt.version)
-    logger.info(
-        "Registered %s v%s and set alias %s", PROMPT_NAME, prompt.version, alias
-    )
-    return PromptResolution(
-        template=DEFAULT_SYSTEM_PROMPT_TEMPLATE,
-        name=PROMPT_NAME,
-        version=int(prompt.version),
-        alias_used=alias,
-    )
-
-
 def _bootstrap_champion() -> PromptResolution:
-    """Cold-start path when @champion doesn't exist in the registry yet.
+    """Cold-start path when @champion doesn't load. Read only.
 
-    Order:
-      1. Legacy alias (default "production") — copy its version to champion so
-         a rolling deploy doesn't flap and the old pods keep serving while the
-         new pods take over.
-      2. Register the inline default (read from system_prompt.md) and seed
-         both aliases.
-      3. Last resort: inline default with version=0 (registry unreachable).
+    The agent never writes the registry: CD's apps `agent_prompt` step
+    (scripts/register_agent_prompt.py --ensure, as the deployer) makes
+    @champion exist before the agent rolls. Order:
+      1. The legacy alias (default "production"), served as it is, without
+         aliasing champion to it, and tagged with its own name.
+      2. Last resort: the inline default (system_prompt.md) with version=0.
     """
     if LEGACY_ALIAS and LEGACY_ALIAS != CHAMPION_ALIAS:
         legacy = _load_alias(LEGACY_ALIAS)
         if legacy is not None:
-            try:
-                mlflow.genai.set_prompt_alias(
-                    name=PROMPT_NAME, alias=CHAMPION_ALIAS, version=legacy.version
-                )
-                logger.info(
-                    "Migrated alias: %s → %s (v%s)",
-                    LEGACY_ALIAS,
-                    CHAMPION_ALIAS,
-                    legacy.version,
-                )
-                return PromptResolution(
-                    template=legacy.template,
-                    name=legacy.name,
-                    version=legacy.version,
-                    alias_used=CHAMPION_ALIAS,
-                )
-            except Exception as e:
-                logger.warning("Could not set %s alias: %s", CHAMPION_ALIAS, e)
+            logger.warning(
+                "Prompt %s@%s not resolvable; serving @%s v%s without aliasing",
+                PROMPT_NAME,
+                CHAMPION_ALIAS,
+                LEGACY_ALIAS,
+                legacy.version,
+            )
+            return legacy
 
-    try:
-        return _register_default_and_alias(CHAMPION_ALIAS)
-    except Exception as e:
-        logger.warning("Prompt Registry unavailable, using inline default: %s", e)
-        return PromptResolution(
-            template=DEFAULT_SYSTEM_PROMPT_TEMPLATE,
-            name=PROMPT_NAME,
-            version=0,
-            alias_used="inline_fallback",
-        )
+    logger.warning(
+        "Prompt Registry unavailable, using inline default: no %s@%s or @%s loads",
+        PROMPT_NAME,
+        CHAMPION_ALIAS,
+        LEGACY_ALIAS,
+    )
+    return PromptResolution(
+        template=DEFAULT_SYSTEM_PROMPT_TEMPLATE,
+        name=PROMPT_NAME,
+        version=0,
+        alias_used="inline_fallback",
+    )
 
 
 def _ttl_seconds() -> float:
@@ -291,9 +269,15 @@ def _resolve_candidate() -> PromptResolution | None:
 
 
 def _bucket(user_email: str | None, thread_id: str | None) -> int:
-    """Deterministic 0-99 bucket from (user_email, thread_id) for traffic split."""
+    """Deterministic 0-99 bucket from (user_email, thread_id) for traffic split.
+
+    In-process only: the bucket is compared with CANDIDATE_TRAFFIC_PCT and
+    dropped, never stored or sent anywhere. SHA-256, not SHA-1 (CodeQL
+    py/weak-sensitive-data-hashing). The switch reassigned buckets once;
+    no user was in an arm, since every target pins the traffic to 0.
+    """
     key = f"{user_email or ''}|{thread_id or ''}".encode()
-    return int.from_bytes(hashlib.sha1(key).digest()[:4], "big") % 100
+    return int.from_bytes(hashlib.sha256(key).digest()[:4], "big") % 100
 
 
 def resolve_prompt(
@@ -317,52 +301,22 @@ def _personalize(template: str, user_context: dict | None) -> str:
 
     first_name = user_context.get("first_name", "there") if user_context else "there"
     role = user_context.get("role", "Reviewer") if user_context else "Reviewer"
-    result = template.replace("{{first_name}}", first_name).replace("{{role}}", role)
 
-    # Strip KG content blocks when the feature is disabled
+    # Strip KG content blocks when the feature is disabled. This runs on the
+    # registry's template before the user's name goes in, so no caller-derived
+    # text reaches the regex: a name made of many "<!-- kg:start -->" would
+    # otherwise make the lazy match quadratic (CodeQL py/polynomial-redos).
     if not getattr(settings, "kg_enabled", False):
-        result = re.sub(
-            r"<!-- kg:start -->.*?<!-- kg:end -->\n?", "", result, flags=re.DOTALL
+        template = re.sub(
+            r"<!-- kg:start -->.*?<!-- kg:end -->\n?", "", template, flags=re.DOTALL
         )
 
-    return result
+    return template.replace("{{first_name}}", first_name).replace("{{role}}", role)
 
 
 def build_system_prompt(user_context: dict | None = None) -> str:
     """Backward-compatible helper — resolves champion only and personalizes."""
     return _personalize(_resolve_champion().template, user_context)
-
-
-def register_default_prompt() -> int:
-    """Force-register the bundled system_prompt.md as a new version under the
-    champion alias. Mostly a bootstrap helper today — ongoing prompt iteration
-    should use scripts/register_agent_prompt.py instead, which decouples
-    prompt edits from code redeploys. Returns the new version id."""
-    prompt = mlflow.genai.register_prompt(
-        name=PROMPT_NAME,
-        template=DEFAULT_SYSTEM_PROMPT_TEMPLATE,
-        commit_message="refresh from graph.py",
-    )
-    mlflow.genai.set_prompt_alias(
-        name=PROMPT_NAME, alias=CHAMPION_ALIAS, version=prompt.version
-    )
-    global _champion_cache
-    _champion_cache = _CachedResolution(
-        PromptResolution(
-            template=DEFAULT_SYSTEM_PROMPT_TEMPLATE,
-            name=PROMPT_NAME,
-            version=int(prompt.version),
-            alias_used=CHAMPION_ALIAS,
-        ),
-        time.monotonic(),
-    )
-    logger.info(
-        "Registered %s v%s as alias %s",
-        PROMPT_NAME,
-        prompt.version,
-        CHAMPION_ALIAS,
-    )
-    return int(prompt.version)
 
 
 def load_prompt_version(version: int) -> PromptResolution:
@@ -376,6 +330,20 @@ def load_prompt_version(version: int) -> PromptResolution:
     )
 
 
+def _llm_limits(
+    max_tokens: int | None, llm_timeout_s: float | None
+) -> tuple[int, float]:
+    """(max_tokens, timeout_s) for the agent LLM: explicit values win, else the
+    unrouted defaults (routing.tier_llm_limits(None), HIGH's values)."""
+    from agent.routing import tier_llm_limits
+
+    default_cap, default_timeout = tier_llm_limits(None)
+    return (
+        default_cap if max_tokens is None else max_tokens,
+        default_timeout if llm_timeout_s is None else llm_timeout_s,
+    )
+
+
 def create_agent(
     user_context: dict | None = None,
     thread_id: str | None = None,
@@ -386,6 +354,8 @@ def create_agent(
     use_responses_api: bool | None = None,
     reasoning_effort: str | None = None,
     llm_endpoint: str | None = None,
+    max_tokens: int | None = None,
+    llm_timeout_s: float | None = None,
 ) -> tuple[object, PromptResolution]:
     """Create the personalized LangGraph ReAct agent.
 
@@ -417,13 +387,17 @@ def create_agent(
     _effort = (
         settings.agent_llm_effort if reasoning_effort is None else reasoning_effort
     )
+    _max_tokens, _timeout_s = _llm_limits(max_tokens, llm_timeout_s)
     _llm_kwargs: dict = dict(
         # Databricks-hosted Claude Opus does not accept `temperature` — the
         # FMAPI returns 400 BAD_REQUEST. Use the model's built-in default.
-        max_tokens=2000,
+        # The output cap is per tier (routing.tier_llm_limits): reasoning
+        # shares it on the responses API, so high effort needs the most.
+        max_tokens=_max_tokens,
         # Bound every model call: a slow/stuck endpoint must fail fast, not hang
         # the request (or a whole GEPA eval run, which makes dozens of calls).
-        timeout=90,
+        # Per tier too, sized for the tier's cap.
+        timeout=_timeout_s,
         max_retries=2,
         # Required so per-token callbacks (on_llm_new_token) fire — used by
         # main.py's _StreamHandler to deliver real token streaming over SSE.
@@ -438,10 +412,12 @@ def create_agent(
         # /responses lets the gateway normalize ONE reasoning.effort across all
         # destinations AND lets reasoning-model destinations tool-call while
         # reasoning (which the /chat/completions path cannot do uniformly).
-        # NOTE: do NOT set output_version="responses/v1" here — it changes the
-        # streamed on_llm_new_token deltas from text to structured content
-        # blocks (dicts), which breaks the SSE 'token' text stream the frontend
-        # renders. The langchain default streams text correctly.
+        # output_version is left unset, which in langchain-openai 1.6.0 means
+        # "responses/v1": on_llm_new_token gets content blocks, not strings
+        # ([{"type": "text", ...}] for answer text, [{"type": "reasoning", ...}]
+        # when a reasoning item starts), and the final message's content is a
+        # list of blocks too. Read text with agent.finish.token_text: the
+        # /responses path sends only that text, and the trace records it.
         _llm_kwargs["use_responses_api"] = True
         _llm_kwargs["reasoning_effort"] = _effort
     llm = build_chat_openai(**_llm_kwargs)
@@ -473,9 +449,11 @@ def create_agent(
         # AsyncPostgresSaver. The legacy /responses path runs agent.invoke()
         # synchronously (in a worker thread) and needs the sync PostgresSaver.
         # Both share the same `public.checkpoint_*` tables under the group role.
+        # The async saver only once setup() has succeeded: before that the
+        # AG-UI graph gets None here and get_agui_graph holds it on memory.
         try:
             if use_v2_prebuilt:
-                checkpointer = get_async_checkpointer()
+                checkpointer = get_ready_async_checkpointer()
             else:
                 checkpointer = get_checkpointer()
         except Exception as e:
@@ -515,11 +493,13 @@ def get_agui_graph(
     llm_endpoint: str | None = None,
     reasoning_effort: str | None = None,
     cache_key: str = "default",
+    max_tokens: int | None = None,
+    llm_timeout_s: float | None = None,
 ) -> object:
     """Compiled graph used by the AG-UI endpoint. Built lazily, cached per
     ``cache_key`` so complexity-tiered routing can hold one graph per tier
-    (endpoint + effort). Called with no args → the single default graph,
-    behavior unchanged."""
+    (endpoint + effort + output cap). Called with no args → the single default
+    graph, at the unrouted limits."""
     global _agui_graph_cache
     if cache_key in _agui_graph_cache:
         return _agui_graph_cache[cache_key]
@@ -539,6 +519,8 @@ def get_agui_graph(
         use_v2_prebuilt=True,
         llm_endpoint=llm_endpoint,
         reasoning_effort=reasoning_effort,
+        max_tokens=max_tokens,
+        llm_timeout_s=llm_timeout_s,
     )
     # AG-UI's LangGraphAgent calls graph.aget_state(...) on every run; if the
     # graph was compiled without a checkpointer (because Lakebase's
@@ -547,6 +529,13 @@ def get_agui_graph(
     # Fall back to an in-process MemorySaver so the AG-UI path is at least
     # usable within a single conversation while we sort out the Lakebase
     # grants. State is lost on pod restart — acceptable for the pilot.
+    #
+    # At module import the graph is ALWAYS compiled without one: the async
+    # Lakebase saver is handed over only after the startup hook's setup()
+    # succeeds (see get_ready_async_checkpointer), whether or not Uvicorn's
+    # loop is already running. So the fallback graph is held for that hook,
+    # which moves it onto Lakebase. Before that hook existed, every AG-UI
+    # conversation lived in this MemorySaver.
     needs_memory_fallback = False
     try:
         from langgraph.pregel.types import CheckpointerProtocol  # type: ignore  # noqa: F401
@@ -563,13 +552,14 @@ def get_agui_graph(
         try:
             from langgraph.checkpoint.memory import MemorySaver
 
-            logger.warning(
-                "AG-UI graph rebuilt with in-memory checkpointer "
-                "(Lakebase checkpointer unavailable at startup)."
+            logger.info(
+                "AG-UI graph starts on an in-memory checkpointer; the startup "
+                "hook moves it onto Lakebase once the async pool is ready."
             )
+            _fb_max_tokens, _fb_timeout_s = _llm_limits(max_tokens, llm_timeout_s)
             _fallback_kwargs: dict = dict(
-                max_tokens=2000,
-                timeout=90,
+                max_tokens=_fb_max_tokens,
+                timeout=_fb_timeout_s,
                 max_retries=2,
                 streaming=True,
             )
@@ -601,9 +591,28 @@ def get_agui_graph(
                 checkpointer=MemorySaver(),
                 store=store,
             )
+            hold_for_lakebase(agent)
         except Exception as e:
             logger.exception(
                 "AG-UI MemorySaver fallback failed; AG-UI endpoint may 500: %s", e
             )
     _agui_graph_cache[cache_key] = agent
     return agent
+
+
+def graph_saver_report() -> dict[str, str]:
+    """{cache_key: "postgres" | "memory" | "none"} for every cached AG-UI graph.
+
+    Reads the saver each compiled graph actually holds, so a graph that never
+    went through hold_for_lakebase() is reported too, not inferred from
+    counters. Iterates a copy of the cache (a lazily compiled graph may land
+    mid-read) and does no I/O, so the reviewer app's /health poll stays cheap.
+    The legacy /responses agent is not here: it is rebuilt per request, and its
+    sync saver is on /health as checkpointer.sync_resolved / sync_available.
+    """
+    from services import checkpointer as _checkpointer
+
+    return {
+        key: _checkpointer.saver_kind(getattr(graph, "checkpointer", None))
+        for key, graph in list(_agui_graph_cache.items())
+    }

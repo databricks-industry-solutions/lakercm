@@ -3,7 +3,7 @@ LakeRCM Agent App — Standalone agent exposing /responses as SSE stream.
 
 Architecture:
   POST /responses -> LangGraph ReAct Agent -> sync tools -> SSE stream
-  (point lookups on Lakebase; analytics on the Reyden warehouse via system.ai.dbsql MCP)
+  (point lookups on Lakebase; analytics on the RT warehouse via system.ai.dbsql MCP)
 """
 
 import json
@@ -63,7 +63,14 @@ logging.getLogger("databricks.sdk").setLevel("WARNING")
 
 logger = logging.getLogger("lakercm.agent")
 
-from agent.graph import create_agent, get_agui_graph  # noqa: E402
+# What /feedback and DELETE /threads return when the work fails. Fixed text:
+# the exception (an MLflow, Lakebase or network error, which can name a host,
+# a role or an experiment) goes to the server log with its traceback, never
+# to the response body (CodeQL py/stack-trace-exposure).
+FEEDBACK_FAILED_DETAIL = "Feedback could not be recorded; see the agent app logs"
+THREAD_DELETE_FAILED_DETAIL = "Thread could not be deleted; see the agent app logs"
+
+from agent.graph import create_agent, get_agui_graph, graph_saver_report  # noqa: E402
 from agent.llm import set_llm_session_id  # noqa: E402
 from agent.tools import (  # noqa: E402
     kg_status,
@@ -91,9 +98,26 @@ from services.otel_fastapi import instrument_fastapi  # noqa: E402
 
 instrument_fastapi(app)
 
-_cors_origins = [
-    o.strip() for o in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()
-]
+
+def _cors_allowed_origins(raw: str) -> list[str]:
+    """CORS_ALLOWED_ORIGINS (comma separated) for the CORSMiddleware below.
+
+    The middleware allows credentials, and Starlette answers a "*" entry, alone
+    or next to real origins, by echoing whatever Origin the caller sends. A "*"
+    is refused here, at import, so the app fails to start rather than let any
+    website call the agent as the signed-in user.
+    """
+    origins = [o.strip() for o in raw.split(",") if o.strip()]
+    if "*" in origins:
+        raise ValueError(
+            'CORS_ALLOWED_ORIGINS must not contain "*": the agent allows '
+            "credentials, so a wildcard would let any website call it as the "
+            "signed-in user. List each front-end origin instead."
+        )
+    return origins
+
+
+_cors_origins = _cors_allowed_origins(os.getenv("CORS_ALLOWED_ORIGINS", ""))
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
@@ -104,23 +128,54 @@ app.add_middleware(
 
 
 @app.on_event("startup")
+async def _preview_startup_fault():
+    """Fail startup on purpose, on a preview slot's agent app only.
+
+    LAKERCM_PREVIEW_FAULT=startup (services/preview_fault.py): Uvicorn logs
+    "Application startup failed. Exiting." and the app never reaches RUNNING.
+    Registered before the checkpointer hook, so it fails before the async pool
+    opens or AsyncPostgresSaver.setup() runs. It can't undo Lakebase work done
+    at import: building the graphs there calls get_store(), which can open the
+    shared sync pool. A no-op on dev and prod, whatever the variable says.
+    """
+    from services.preview_fault import raise_if_startup_fault
+
+    raise_if_startup_fault()
+
+
+@app.on_event("startup")
 async def _bootstrap_async_checkpointer():
-    """Open the AsyncConnectionPool and run AsyncPostgresSaver.setup() once,
-    inside the live FastAPI event loop. The AG-UI graph was constructed at
-    module-import with the saver reference already attached; this step just
-    finishes its initialization (opens the pool, creates/verifies the
-    `public.checkpoint_*` tables under the group-backed role).
+    """Open the AsyncConnectionPool, run AsyncPostgresSaver.setup() once and
+    move the AG-UI graphs onto the saver, inside the live FastAPI event loop.
+
+    The graphs are compiled at module import, before this hook has opened
+    the pool or run setup(), so they start on a MemorySaver, whether or not
+    Uvicorn's loop is already running then (it is: Uvicorn imports `main:app`
+    inside it). They move only if setup() succeeds; otherwise they keep the
+    MemorySaver. This docstring used to say the saver was "already attached"
+    at import; it never was, and every AG-UI conversation's state lived in
+    process memory: lost on restart, never evicted, untouched by
+    delete_thread. setup() creates or verifies the `public.checkpoint_*`
+    tables under the group-backed role.
+
+    A failed init is no longer a warning to forget. Uvicorn serves nothing
+    until this hook returns, so it retries here, with no conversation yet to
+    lose: up to 3 attempts, 2s then 5s apart, under a 45s deadline. If they all
+    fail, it logs one ERROR, sets checkpointer.init_failed, and the agent keeps
+    serving on the MemorySaver with /health degraded (checkpointer_init_failed)
+    until it is restarted after the repair. No retry after serving starts: a
+    late move would drop the turns of every chat begun on memory.
 
     Tracing is disabled inside this block because `mlflow.langchain.autolog()`
     is already active and would promote the setup DDL into orphan root
     traces in the experiment. The setup runs once per pod boot — observed
     via logs, not MLflow.
     """
-    from services.checkpointer import init_async_checkpointer
+    from services.checkpointer import bootstrap_async_checkpointer
     from services.tracing import tracing_disabled
 
     with tracing_disabled():
-        await init_async_checkpointer()
+        await bootstrap_async_checkpointer()
 
 
 @app.on_event("shutdown")
@@ -188,23 +243,70 @@ async def health():
     """Readiness-aware health with reviewer-style degraded semantics.
 
     The agent still serves stateless turns when the checkpointer is down, so
-    degraded != dead. Read-only — never opens pools or triggers setup()
+    degraded != dead, and the response is always HTTP 200: a failing probe can
+    get the app restarted, which cannot fix a grant and wipes the chats the
+    MemorySaver holds. Read-only — never opens pools or triggers setup()
     (health probes must not mutate state). Pattern absorbed from the
     agent-openai-advanced template review.
+
+    `conversation_durability` is {state, reason, graphs}: state is durable,
+    ephemeral or unknown, reason a code (None iff durable), graphs the saver
+    each cached AG-UI graph holds. The reviewer app relays state and reason.
     """
     from config import settings
-    from services.checkpointer import checkpointer_status
+    from services.checkpointer import (
+        checkpointer_status,
+        conversation_durability,
+        lakebase_branch,
+    )
+    from services.observability import tracing_status
+    from services.preview_fault import active_fault
 
     cp = checkpointer_status()
+    # setup() finishing is not enough: it reported healthy while every AG-UI
+    # graph still ran on its boot-time MemorySaver. Healthy only if every
+    # cached graph holds the ready Postgres saver.
+    durability = conversation_durability(graph_saver_report)
+    # Which backend search_payer_policy reads, and whether it can. Probed
+    # over the agent's own connection and cached 5 min (agent.tools), so a
+    # missing reader grant on this branch shows here. In a thread with a
+    # deadline: the probe is a blocking DB round trip on a cache miss. It
+    # doesn't move `status`: the agent answers everything else without it.
+    import asyncio
+
+    try:
+        from agent.tools import policy_retrieval_status
+
+        policy_retrieval = await asyncio.wait_for(
+            asyncio.to_thread(policy_retrieval_status), timeout=5.0
+        )
+    except TimeoutError:
+        # The probe thread finishes and fills the cache for the next call.
+        policy_retrieval = {"state": "unknown", "reason": "probe_timeout"}
+    except Exception as e:  # noqa: BLE001 - health never raises
+        policy_retrieval = {"state": "unknown", "reason": type(e).__name__}
     return {
-        "status": "healthy" if cp["async_setup_done"] else "degraded",
+        "status": "healthy" if durability["state"] == "durable" else "degraded",
         "service": "lakercm-agent",
         "version": "1.0.0",
         "checkpointer": cp,
+        "conversation_durability": durability,
+        # The fault injected on purpose on a preview slot (LAKERCM_PREVIEW_FAULT,
+        # services/preview_fault.py), so a degraded state there reads as a test,
+        # not an incident. Always null on dev and prod.
+        "preview_fault": active_fault(),
         "experiment_configured": bool(
             os.getenv("MLFLOW_EXPERIMENT_ID") or settings.mlflow_experiment_name
         ),
+        # Whether traces are actually written: state ok, or
+        # experiment_missing / lookup_failed, when the agent runs with tracing
+        # off (no-op) because it never creates its own experiment.
+        "tracing": tracing_status(),
         "lakebase_host": settings.pg_host or None,
+        # The Lakebase branch every pool connects to (ENDPOINT_NAME's branch
+        # segment), so the one the checkpoints are on: "production" on dev, the
+        # slot's own child branch "pvN" on a preview slot. No I/O.
+        "lakebase_branch": lakebase_branch(settings.endpoint_name),
         # Whether the tier selector in the UI actually does anything. Without
         # this, "routing is on" could only be inferred from a routing_marker
         # event appearing in an SSE stream.
@@ -215,11 +317,12 @@ async def health():
         # rotated log window would otherwise have eaten.
         "routing_turns": dict(_ROUTING_TURNS),
         # Whether the knowledge-graph traversal tool is actually registered in
-        # this pod. #88 shipped the tool but its two env vars were missing, so it
+        # this pod. An earlier build shipped the tool without its two env vars, so it
         # was dark with no way to tell from outside; `reason` also catches the
         # half-state where the flag is on but the schema is empty, which
         # registers the tool and then refuses every call.
         "kg": kg_status(),
+        "policy_retrieval": policy_retrieval,
     }
 
 
@@ -266,6 +369,11 @@ import contextvars as _contextvars  # noqa: E402
 _agui_user_email: _contextvars.ContextVar[str] = _contextvars.ContextVar(
     "_agui_user_email", default="unknown"
 )
+# Whether the Apps proxy forwarded the reviewer app's SP as the caller: only
+# then may the run's forwardedProps name the user (services/thread_owner.py).
+_agui_caller_is_reviewer: _contextvars.ContextVar[bool] = _contextvars.ContextVar(
+    "_agui_caller_is_reviewer", default=False
+)
 
 
 @app.middleware("http")
@@ -289,6 +397,11 @@ async def _capture_forwarded_user(request: Request, call_next):
         )
         resolved = raw_email if "@" in raw_email else "unknown"
         _agui_user_email.set(resolved)
+        from services.thread_owner import caller_is_reviewer_app, reviewer_sp_client_id
+
+        _agui_caller_is_reviewer.set(
+            caller_is_reviewer_app(request.headers, reviewer_sp_client_id())
+        )
         logger.info(
             "agui middleware captured user=%s (raw=%r) for path=%s",
             resolved,
@@ -349,46 +462,15 @@ class _TracedAGUIAgent(LangGraphAgent):
         cloned._tier_agents = self._tier_agents
         return cloned
 
-    async def run(self, input):
-        import mlflow as _mlflow
+    async def _resolve_routing(self, thread_id, user_text, fp):
+        """(tier, source, requested, inner agent) for this turn.
 
-        thread_id = getattr(input, "thread_id", None) or "unknown"
-        # Pin this conversation to one gateway destination for prefix-cache
-        # reuse + a consistent model across turns. Set here (the async task that
-        # calls the graph) so the async httpx auth hook sees it on every LLM
-        # call. "unknown" is fine — a stable-per-conversation key is all the
-        # gateway's rendezvous hashing needs.
-        set_llm_session_id(thread_id)
-        # Prefer user_email from the AG-UI body's forwardedProps — the
-        # reviewer-app proxy injects it there because Databricks Apps
-        # app-to-app calls overwrite `x-forwarded-email` with the
-        # calling app's SP UUID, making header-based identity unreliable.
-        # Fall back to the header-derived contextvar in case a future
-        # client posts to /copilotkit directly with the right header.
-        fp = getattr(input, "forwarded_props", None) or {}
-        fp_email = fp.get("user_email") if isinstance(fp, dict) else None
-        user_email = (
-            fp_email
-            if isinstance(fp_email, str) and "@" in fp_email
-            else _agui_user_email.get("unknown")
-        )
-        # The in-document reviewer assistant injects the open document id via
-        # forwardedProps.document_id. Park it (and the resolved user_email) in
-        # the tools' contextvars so the reviewer-action + memory tools are
-        # scoped to the right document and reviewer. Setting these BEFORE the
-        # graph runs is what lets the sync tools (run in an executor thread by
-        # LangChain, which copies the context) read them. The legacy /responses
-        # path sets set_authorized_user_email itself; the AG-UI path did not,
-        # so this also closes that gap for the memory tools.
-        fp_document_id = fp.get("document_id") if isinstance(fp, dict) else None
-        set_authorized_user_email(user_email)
-        set_active_document_id(fp_document_id)
-
-        user_text = _extract_latest_user_text(input)
-
-        # Complexity-tiered routing: pick the per-tier agent (an INDEPENDENT
-        # instance) for this conversation. Off/unresolved → self.graph via
-        # super().run(). A resolution failure never breaks the stream.
+        Complexity-tiered routing picks the per-tier agent (an INDEPENDENT
+        instance) for this conversation. Off or unresolved: the inner agent is
+        None, so the run uses self.graph via super().run(). A resolution failure
+        never breaks the stream. run() calls this inside agent_turn_agui's span,
+        so the classifier's model call is traced as a child of the turn.
+        """
         routing_tier = None
         routing_source = None
         requested = None
@@ -438,6 +520,15 @@ class _TracedAGUIAgent(LangGraphAgent):
                 # escalation. Set BEFORE the graph runs.
                 set_routing_decision(routing_tier, routing_source)
                 inner_agent = self._tier_agents.get(routing_tier)
+                # Clone it for this run. The tier agents are boot-time singletons
+                # shared by every conversation, and LangGraphAgent keeps its run
+                # state (active_run, messages_in_process) on the instance, which is
+                # why add_langgraph_fastapi_endpoint clones the dispatcher per
+                # request. Without this, two conversations routed to the same tier
+                # at once overwrite each other's run state, and one of the streams
+                # ends with no answer. clone() reuses the compiled graph.
+                if inner_agent is not None:
+                    inner_agent = inner_agent.clone()
                 _ROUTING_TURNS["resolved"] = _ROUTING_TURNS.get("resolved", 0) + 1
                 _ROUTING_TURNS["last_source"] = routing_source
                 _ROUTING_TURNS["last_tier"] = routing_tier
@@ -445,10 +536,143 @@ class _TracedAGUIAgent(LangGraphAgent):
                 logger.warning("AG-UI tier routing failed; using default graph: %s", e)
                 _ROUTING_TURNS["failed"] = _ROUTING_TURNS.get("failed", 0) + 1
                 _ROUTING_TURNS["last_error"] = f"{type(e).__name__}: {e}"[:200]
+        return routing_tier, routing_source, requested, inner_agent
+
+    @staticmethod
+    def _end_cut_model_spans(trace_id: str) -> int:
+        """End the model-call spans a cut left open; returns how many.
+
+        A model call cancelled mid-stream never reports its end: langchain's
+        agenerate awaits a gather that the cancel interrupts, so on_llm_error
+        never runs and its CHAT_MODEL span stays open. mlflow holds a trace's
+        info (the trace_metadata row, its tags, sizeStats) until every span
+        has ended, so the cut turn got none at all. Only model spans:
+        the graph's own spans, and a tool still running in its thread, end by
+        themselves after the root, and mlflow then writes the trace.
+        """
+        from mlflow.entities import SpanStatus, SpanStatusCode, SpanType
+        from mlflow.tracing.trace_manager import InMemoryTraceManager
+
+        with InMemoryTraceManager.get_instance().get_trace(trace_id) as trace:
+            spans = list(trace.span_dict.values()) if trace is not None else []
+        cut = [
+            s
+            for s in spans
+            if s.end_time_ns is None
+            and s.span_type in (SpanType.CHAT_MODEL, SpanType.LLM)
+        ]
+        for s in cut:
+            s.end(status=SpanStatus(SpanStatusCode.ERROR, "turn_cancelled"))
+        return len(cut)
+
+    async def run(self, input):
+        import asyncio
+
+        import mlflow as _mlflow
+
+        thread_id = getattr(input, "thread_id", None) or "unknown"
+        # Pin this conversation to one gateway destination for prefix-cache
+        # reuse + a consistent model across turns. Set here (the async task that
+        # calls the graph) so the async httpx auth hook sees it on every LLM
+        # call. "unknown" is fine — a stable-per-conversation key is all the
+        # gateway's rendezvous hashing needs.
+        set_llm_session_id(thread_id)
+        # The reviewer-app proxy names the user in forwardedProps.user_email,
+        # because Databricks Apps app-to-app calls overwrite `x-forwarded-email`
+        # with the calling app's SP UUID. That body email is believed only when
+        # the proxy forwarded the reviewer app's SP as the caller. Any other
+        # caller runs as the person the proxy forwarded, whatever its body says
+        # (services/thread_owner.chat_user_email).
+        fp = getattr(input, "forwarded_props", None) or {}
+        # No subgraph streaming. The graph has no subgraphs, and with
+        # subgraphs=True (ag_ui_langgraph's default) a client disconnect, which
+        # Starlette delivers through an anyio cancel scope, leaves the in-flight
+        # model call running to its end after the run is gone. Set here,
+        # so the per-tier agents get it too; the relay never sends it.
+        if isinstance(fp, dict):
+            fp = {**fp, "stream_subgraphs": False}
+            input = input.model_copy(update={"forwarded_props": fp})
+        fp_email = fp.get("user_email") if isinstance(fp, dict) else None
+        from services.thread_owner import (
+            MISMATCH as _MISMATCH,
+            chat_user_email,
+            thread_has_other_owner,
+        )
+
+        caller_is_reviewer = _agui_caller_is_reviewer.get()
+        forwarded = _agui_user_email.get()
+        resolved_email, email_source = chat_user_email(
+            fp_email, caller_is_reviewer, forwarded if "@" in forwarded else None
+        )
+        if email_source == _MISMATCH:
+            logger.warning(
+                "AG-UI run: ignored a forwardedProps user_email that differs from "
+                "the forwarded caller (thread_id=%s)",
+                thread_id,
+            )
+        user_email = resolved_email or "unknown"
+        if not caller_is_reviewer and thread_id != "unknown":
+            # The reviewer app checks the conversation's owner before it relays
+            # a run; a direct caller gets the same check here.
+            other = await asyncio.to_thread(
+                thread_has_other_owner, get_db, thread_id, resolved_email
+            )
+            if other is not False:
+                from ag_ui.core import RunErrorEvent
+
+                logger.warning(
+                    "AG-UI run refused for thread_id=%s user=%s: %s",
+                    thread_id,
+                    user_email,
+                    "owner lookup failed" if other is None else "another owner",
+                )
+                yield RunErrorEvent(
+                    message=(
+                        "could not check the conversation's owner"
+                        if other is None
+                        else "conversation not found"
+                    ),
+                    code="owner_check_failed" if other is None else "thread_not_found",
+                )
+                return
+        # The in-document reviewer assistant injects the open document id via
+        # forwardedProps.document_id. Park it (and the resolved user_email) in
+        # the tools' contextvars so the reviewer-action + memory tools are
+        # scoped to the right document and reviewer. Setting these BEFORE the
+        # graph runs is what lets the sync tools (run in an executor thread by
+        # LangChain, which copies the context) read them. The legacy /responses
+        # path sets set_authorized_user_email itself; the AG-UI path did not,
+        # so this also closes that gap for the memory tools.
+        fp_document_id = fp.get("document_id") if isinstance(fp, dict) else None
+        set_authorized_user_email(user_email)
+        set_active_document_id(fp_document_id)
+
+        user_text = _extract_latest_user_text(input)
 
         assistant_text_parts: list[str] = []
+        from agent.finish import TRACE_TAG, UNKNOWN, AguiFinishGuard
 
         with _mlflow.start_span(name="agent_turn_agui", span_type="CHAIN") as span:
+            # Routing runs inside the turn's span, so the classifier's model call
+            # is a child of agent_turn_agui. It used to run first and root a
+            # trace of its own, which the scheduled scorers then assessed.
+            routing_tier, routing_source, requested, inner_agent = (
+                await self._resolve_routing(thread_id, user_text, fp)
+            )
+            # Reads how the agent's last model call ended and, when it was cut
+            # short or gave no answer, adds a notice message before RUN_FINISHED
+            # . The cap is the one this run's graph was built with: the
+            # tier's, or the unrouted one for the default graph.
+            try:
+                from agent.routing import tier_llm_limits
+
+                run_cap = tier_llm_limits(
+                    routing_tier if inner_agent is not None else None
+                )[0]
+            except Exception:
+                run_cap = None
+            finish_guard = AguiFinishGuard(cap=run_cap)
+
             # session.thread_id / session.user_email tags + matching
             # metadata — exact same shape as the legacy /responses path
             # so MLflow UI filters and Scheduled Scorer queries work
@@ -530,7 +754,30 @@ class _TracedAGUIAgent(LangGraphAgent):
                                 assistant_text_parts.append(delta)
                     except Exception:
                         pass
+                    try:
+                        extra_events = finish_guard.extra_events(event)
+                    except Exception as e:
+                        logger.warning("AG-UI finish guard failed: %s", e)
+                        extra_events = []
+                    for extra in extra_events:
+                        yield extra
                     yield event
+
+                finish_reason = finish_guard.reason or UNKNOWN
+                try:
+                    span.set_attributes({TRACE_TAG: finish_reason})
+                    _mlflow.update_current_trace(tags={TRACE_TAG: finish_reason})
+                except Exception as e:
+                    logger.debug("finish_reason tag (AG-UI) failed: %s", e)
+                if finish_guard.notice_sent:
+                    logger.warning(
+                        "AG-UI turn ended without a full answer (finish_reason=%s, "
+                        "text_streamed=%s, tier=%s, cap=%s); notice sent",
+                        finish_reason,
+                        finish_guard.streamed_text,
+                        routing_tier or "-",
+                        run_cap,
+                    )
 
                 final_text = "".join(assistant_text_parts).strip()
                 if final_text:
@@ -544,6 +791,22 @@ class _TracedAGUIAgent(LangGraphAgent):
                         _mlflow.update_current_trace(response_preview=final_text[:200])
                     except Exception:
                         pass
+            except asyncio.CancelledError:
+                # A cut turn: the client went away (a /chat conversation change,
+                # the pane unmounting, an idle cut) or the app is stopping.
+                # CancelledError isn't an Exception, so the handler below misses
+                # it and the code after the loop never runs: untagged, the trace
+                # read as an OK turn with no answer. Tag, then re-raise.
+                try:
+                    span.set_attributes({TRACE_TAG: "turn_cancelled"})
+                    _mlflow.update_current_trace(tags={TRACE_TAG: "turn_cancelled"})
+                except Exception:
+                    pass
+                try:
+                    self._end_cut_model_spans(span.trace_id)
+                except Exception:
+                    pass
+                raise
             except Exception as e:
                 try:
                     _mlflow.update_current_trace(
@@ -575,15 +838,20 @@ with _boot_tracing_disabled():
         from config import settings as _boot_settings
 
         if _boot_settings.routing_enabled:
-            from agent.routing import tier_to_endpoint_effort
+            from agent.routing import tier_llm_limits, tier_to_endpoint_effort
 
             _agui_tier_agents = {}
             for _tier in ("low", "med", "high"):
                 _ep, _eff = tier_to_endpoint_effort(_tier)
+                _cap, _timeout_s = tier_llm_limits(_tier)
+                # The cap and timeout are in the key: two tiers that share an
+                # endpoint and effort but not limits need separate graphs.
                 _g = get_agui_graph(
                     llm_endpoint=_ep,
                     reasoning_effort=_eff,
-                    cache_key=f"{_ep or 'blend'}|{_eff}",
+                    max_tokens=_cap,
+                    llm_timeout_s=_timeout_s,
+                    cache_key=f"{_ep or 'blend'}|{_eff}|{_cap}|{_timeout_s:g}",
                 )
                 _agui_tier_agents[_tier] = LangGraphAgent(
                     name="lakercm_agent",
@@ -716,44 +984,86 @@ async def feedback(request: Request):
 
     Feedback is bound to the trace produced by the originating /responses call
     (the UI captured the trace_id from the SSE stream).
-    """
-    import mlflow
-    from mlflow.entities import AssessmentSource
 
+    The client gets the trace id before the trace is exported, so a thumbs-up
+    right at the end of a turn can find no trace yet. The write is retried on
+    trace-not-found only, for 10 s in total, each call bounded by the budget
+    left as its own HTTP timeout; past that the answer is a 503 with
+    Retry-After and fixed text (services/trace_feedback.py).
+
+    Owner check first (services/trace_owner.py): the feedback is for the
+    JSON body's `user_email` when the caller is the reviewer app's SP
+    (REVIEWER_SP_CLIENT_ID), or else the caller's own forwarded email when it is
+    a person, and that email must have the trace on one of its rows in
+    public.conversations. An unknown trace and someone else's both get the same
+    404, and a trace id that couldn't be stored (not a string, longer than 128)
+    gets it without a query; any other caller is a 404 too. An owner lookup
+    that fails or runs out of time is a 503. Nothing is written in any of these
+    cases. The check runs before the no-op shortcut, so the answer for any
+    trace id depends on its owner first. The reviewer app checks before
+    relaying; this is the agent's second line. An owned feedback is logged with
+    the check's result in the assessment's metadata.
+    """
+    from services import trace_feedback, trace_owner
+
+    # The one deadline (WAIT_S) runs from here, through the owner check and
+    # every step of the write.
+    started = trace_feedback.now()
     body = await request.json()
     trace_id = body.get("trace_id")
     value = body.get("value")
     if not trace_id or value is None:
         return {"status": "error", "detail": "trace_id and value are required"}
 
-    # Prefer body.user_email — Databricks Apps app-to-app calls overwrite
-    # `x-forwarded-email` with the calling app's SP UUID, so the header is
-    # unreliable in the reviewer-app → agent-app hop. The reviewer-app
-    # feedback proxy now injects user_email into the body for the same
-    # reason the AG-UI proxy injects forwardedProps.user_email.
-    body_email = body.get("user_email") if isinstance(body, dict) else None
-    if isinstance(body_email, str) and "@" in body_email:
-        user_email = body_email
-    else:
-        _raw_email = (
-            request.headers.get("x-forwarded-email")
-            or request.headers.get("x-forwarded-preferred-username")
-            or request.headers.get("x-forwarded-user")
-            or ""
+    # Before the try below: its except turns every exception into a 200.
+    owner = await trace_owner.check(
+        get_db,
+        request.headers,
+        body,
+        trace_id,
+        time_left_s=started + trace_feedback.WAIT_S - trace_feedback.now(),
+    )
+    if not owner.owned:
+        logger.warning(
+            "feedback refused trace_id=%.160r user=%s (from %s): %s",
+            trace_id,
+            owner.email or "unknown",
+            owner.email_source,
+            owner.status,
         )
-        user_email = _raw_email if "@" in _raw_email else "unknown"
+        if owner.status == trace_owner.LOOKUP_FAILED:
+            raise HTTPException(
+                status_code=503, detail=trace_owner.LOOKUP_FAILED_DETAIL
+            )
+        raise HTTPException(status_code=404, detail=trace_owner.NOT_FOUND_DETAIL)
+    # Databricks Apps app-to-app calls overwrite `x-forwarded-email` with the
+    # calling app's SP UUID, so the reviewer app names its user in the body;
+    # the check above believed that body only from the reviewer app's SP.
+    user_email = owner.email
 
     try:
-        mlflow.log_feedback(
-            trace_id=trace_id,
+        if trace_feedback.is_no_op_trace(trace_id):
+            # Tracing was off for that turn: nothing to attach it to, as before.
+            return {"status": "ok"}
+        path, query, payload = trace_feedback.feedback_request(
+            trace_id,
             name=body.get("name", "user_satisfaction"),
             value=bool(value),
             rationale=body.get("rationale"),
-            source=AssessmentSource(source_type="HUMAN", source_id=user_email),
+            source_id=user_email,
+            metadata=owner.metadata(),
         )
+        outcome = await trace_feedback.record_when_exported(
+            lambda attempt: trace_feedback.post_feedback(path, query, payload, attempt),
+            trace_id,
+            started=started,
+        )
+        if not outcome.recorded:
+            return trace_feedback.trace_pending_response(outcome)
         return {"status": "ok"}
-    except Exception as exc:
-        return {"status": "error", "detail": f"{type(exc).__name__}: {exc}"}
+    except Exception:
+        logger.exception("feedback: log_feedback failed for trace_id=%r", trace_id)
+        return {"status": "error", "detail": FEEDBACK_FAILED_DETAIL}
 
 
 @app.delete("/threads/{thread_id}")
@@ -764,7 +1074,17 @@ async def delete_thread_endpoint(thread_id: str, request: Request):
     a conversation. Long-term memories in public.store are user-scoped, not
     conversation-scoped, and are intentionally preserved.
 
-    Idempotent: deleting a missing thread returns 200 with status=skipped.
+    Owner check first: the owner's email is the JSON body's
+    `user_email` when the caller is the reviewer app's SP (REVIEWER_SP_CLIENT_ID),
+    or else the caller's own forwarded email when it is a person. The thread is
+    deleted only when that email owns its rows in public.conversations and no
+    other user has any. Anything else (another app principal, no identity, a
+    person naming someone else) is a 404 and nothing is deleted; an owner
+    lookup that fails is a 503. The reviewer app checks ownership before
+    calling; this is the agent's second line.
+
+    Idempotent for the owner: a thread with rows but no checkpointer state
+    returns 200 (the checkpointer delete is a no-op).
 
     No MLflow span is opened here: thread deletes are admin/cleanup
     activity, not user agent turns, and a per-delete trace is
@@ -775,14 +1095,47 @@ async def delete_thread_endpoint(thread_id: str, request: Request):
     if not thread_id or len(thread_id) > 64:
         raise HTTPException(status_code=400, detail="invalid thread_id")
 
-    _raw_email = (
-        request.headers.get("x-forwarded-email")
-        or request.headers.get("x-forwarded-preferred-username")
-        or request.headers.get("x-forwarded-user")
-        or ""
+    from services.thread_owner import (
+        LOOKUP_FAILED,
+        OWNED,
+        requested_owner_email,
+        reviewer_sp_client_id,
+        thread_owner_status,
     )
-    user_email = _raw_email if "@" in _raw_email else "unknown"
-    logger.info("thread_delete request thread_id=%s user=%s", thread_id, user_email)
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    reviewer_sp = reviewer_sp_client_id()
+    user_email, email_source = requested_owner_email(request.headers, body, reviewer_sp)
+    logger.info(
+        "thread_delete request thread_id=%s user=%s (from %s)",
+        thread_id,
+        user_email or "unknown",
+        email_source,
+    )
+    owner = thread_owner_status(get_db(), thread_id, user_email, email_source)
+    if owner != OWNED:
+        # The forwarded identity is logged so a reviewer app the agent doesn't
+        # recognize (REVIEWER_SP_CLIENT_ID unset, or the proxy carrying its SP
+        # elsewhere) shows up as such, not as a silent 404.
+        logger.warning(
+            "thread_delete refused thread_id=%s user=%s: %s (forwarded "
+            "email=%r preferred=%r user=%r; reviewer SP configured: %s)",
+            thread_id,
+            user_email or "unknown",
+            owner,
+            (request.headers.get("x-forwarded-email") or "")[:64],
+            (request.headers.get("x-forwarded-preferred-username") or "")[:64],
+            (request.headers.get("x-forwarded-user") or "")[:64],
+            bool(reviewer_sp),
+        )
+        if owner == LOOKUP_FAILED:
+            raise HTTPException(
+                status_code=503, detail="could not check the thread's owner"
+            )
+        raise HTTPException(status_code=404, detail="thread not found")
 
     try:
         result = delete_checkpointer_thread(thread_id)
@@ -792,11 +1145,9 @@ async def delete_thread_endpoint(thread_id: str, request: Request):
             "memory": "skipped",
             "thread_id": thread_id,
         }
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"{type(exc).__name__}: {str(exc)[:300]}",
-        )
+    except Exception:
+        logger.exception("thread_delete failed thread_id=%s", thread_id)
+        raise HTTPException(status_code=500, detail=THREAD_DELETE_FAILED_DETAIL)
 
 
 @app.post("/responses")
@@ -822,20 +1173,54 @@ async def responses(request: Request):
     messages = body.get("messages") or body.get("input") or []
     conversation_id = body.get("conversation_id")
 
-    # Server-side user resolution from forwarded headers
-    _raw_email = (
-        request.headers.get("x-forwarded-email")
-        or request.headers.get("x-forwarded-preferred-username")
-        or request.headers.get("x-forwarded-user")
-        or ""
-    )
-    email = _raw_email if "@" in _raw_email else ""
-    server_user = get_user_for_email(email)
+    # Who the turn runs as. The reviewer app relays for the signed-in reviewer
+    # and names them in user_context.user_email, which is believed only when the
+    # Apps proxy forwarded the reviewer app's SP as the caller. Anyone else runs
+    # as the person the proxy forwarded (services/thread_owner.chat_user_email).
+    import asyncio
 
-    # Allow client to override user_email (for proxied requests)
+    from services.thread_owner import (
+        MISMATCH,
+        caller_is_reviewer_app,
+        chat_user_email,
+        forwarded_person_email,
+        reviewer_sp_client_id,
+        thread_has_other_owner,
+    )
+
     user_context_body = body.get("user_context") or {}
+    caller_is_reviewer = caller_is_reviewer_app(
+        request.headers, reviewer_sp_client_id()
+    )
+    resolved_email, email_source = chat_user_email(
+        (
+            user_context_body.get("user_email")
+            if isinstance(user_context_body, dict)
+            else None
+        ),
+        caller_is_reviewer,
+        forwarded_person_email(request.headers),
+    )
+    if email_source == MISMATCH:
+        logger.warning(
+            "responses: ignored a user_context.user_email that differs from the "
+            "forwarded caller"
+        )
+    if not caller_is_reviewer and conversation_id:
+        # The reviewer app checks the conversation's owner before it relays a
+        # turn; a direct caller gets the same check here.
+        other = await asyncio.to_thread(
+            thread_has_other_owner, get_db, str(conversation_id), resolved_email
+        )
+        if other is None:
+            raise HTTPException(
+                status_code=503, detail="could not check the conversation's owner"
+            )
+        if other:
+            raise HTTPException(status_code=404, detail="conversation not found")
+    server_user = get_user_for_email(resolved_email or "")
     user_context = {
-        "user_email": user_context_body.get("user_email") or server_user["user_email"],
+        "user_email": server_user["user_email"],
         "display_name": server_user.get("display_name", "Reviewer"),
         "first_name": server_user.get("first_name", "there"),
         "role": server_user.get("role", "Reviewer"),
@@ -897,13 +1282,19 @@ async def responses(request: Request):
             routing_source = None
             _tier_endpoint = None
             _tier_effort = None
+            # None → create_agent's unrouted limits (routing off, or a tier that
+            # didn't resolve, both of which run at LLM_EFFORT).
+            _tier_max_tokens = None
+            _tier_timeout_s = None
             _requested = None
+            _routing_ms = None
             if _settings.routing_enabled:
                 try:
                     from agent.routing import (
                         normalize_requested_tier,
                         resolve_tier,
                         set_routing_decision,
+                        tier_llm_limits,
                         tier_to_endpoint_effort,
                     )
 
@@ -916,17 +1307,30 @@ async def responses(request: Request):
                         if isinstance(user_context, dict)
                         else None
                     )
-                    routing_tier, routing_source = await resolve_tier(
-                        thread_id, latest_user_content, requested=_requested
-                    )
+                    # The turn's agent_turn span opens later, in the worker
+                    # thread, so the classifier's model call can't nest under
+                    # it here. Untraced, scoped to this call (a ContextVar, not
+                    # the process-wide switch services.tracing uses at boot), it
+                    # no longer roots a trace of its own that the scheduled
+                    # scorers assess. Its tier and time go on agent_turn.
+                    _routing_started = time.monotonic()
+                    with mlflow.tracing.context(enabled=False):
+                        routing_tier, routing_source = await resolve_tier(
+                            thread_id, latest_user_content, requested=_requested
+                        )
+                    _routing_ms = int((time.monotonic() - _routing_started) * 1000)
                     set_routing_decision(routing_tier, routing_source)
                     _tier_endpoint, _tier_effort = tier_to_endpoint_effort(routing_tier)
+                    _tier_max_tokens, _tier_timeout_s = tier_llm_limits(routing_tier)
                     logger.info(
-                        "routing tier=%s source=%s endpoint=%s effort=%s",
+                        "routing tier=%s source=%s endpoint=%s effort=%s "
+                        "max_tokens=%s timeout_s=%s",
                         routing_tier,
                         routing_source,
                         _tier_endpoint or "(blend)",
                         _tier_effort,
+                        _tier_max_tokens,
+                        _tier_timeout_s,
                         extra=log_extra,
                     )
                 except Exception as e:
@@ -940,7 +1344,17 @@ async def responses(request: Request):
                 thread_id=thread_id,
                 llm_endpoint=_tier_endpoint,
                 reasoning_effort=_tier_effort,
+                max_tokens=_tier_max_tokens,
+                llm_timeout_s=_tier_timeout_s,
             )
+            # The cap this turn's calls run under, so the finish check can tell
+            # "used the whole cap" from "stopped early" (agent/finish.py).
+            if _tier_max_tokens is not None:
+                _turn_cap = _tier_max_tokens
+            else:
+                from agent.routing import tier_llm_limits as _unrouted_limits
+
+                _turn_cap = _unrouted_limits(None)[0]
             input_state = {"messages": [HumanMessage(content=latest_user_content)]}
             # recursion_limit caps the agent loop so a runaway plan (LLM
             # ignores tool result, re-calls same tool) fails fast at ~5
@@ -968,60 +1382,16 @@ async def responses(request: Request):
             # same thread agent.invoke runs on. This matches Databricks's
             # canonical Mosaic AI Agent pattern at
             # mlflow/genai/agent_server/server.py:313-330.
-            import queue as _queue
             import threading
 
-            from langchain_core.callbacks import BaseCallbackHandler
+            from agent.responses_stream import ResponsesStreamHandler
 
             _SENTINEL = object()
 
-            class _StreamHandler(BaseCallbackHandler):
-                def __init__(self):
-                    self.q = _queue.Queue()
-                    # Track tool execution wall-clock time. Keyed by
-                    # LangChain run_id (UUID per tool invocation, unique
-                    # even when the same tool is called twice in a turn).
-                    # Server-measured timing is the source of truth — the
-                    # frontend's SSE-arrival diff was always near-zero
-                    # because the events are queued back-to-back.
-                    self.tool_starts: dict = {}
-
-                def on_llm_new_token(self, token, **kwargs):  # noqa: D401
-                    if token:
-                        self.q.put(("token", token))
-
-                def on_tool_start(self, serialized, input_str, **kwargs):
-                    name = (serialized or {}).get("name") or "tool"
-                    run_id = str(kwargs.get("run_id") or "")
-                    try:
-                        tool_input = json.loads(input_str) if input_str else {}
-                    except Exception:
-                        tool_input = {"raw": str(input_str)[:200]}
-                    if run_id:
-                        self.tool_starts[run_id] = time.monotonic()
-                    self.q.put(("tool_start", name, tool_input, run_id))
-
-                def on_tool_end(self, output, **kwargs):
-                    name = kwargs.get("name") or "tool"
-                    run_id = str(kwargs.get("run_id") or "")
-                    out_str = (
-                        output.content
-                        if hasattr(output, "content")
-                        else str(output) if output is not None else ""
-                    )
-                    if not isinstance(out_str, str):
-                        out_str = str(out_str)
-                    if len(out_str) > 500:
-                        out_str = out_str[:500] + "..."
-                    start = self.tool_starts.pop(run_id, None) if run_id else None
-                    duration_ms = (
-                        int((time.monotonic() - start) * 1000)
-                        if start is not None
-                        else None
-                    )
-                    self.q.put(("tool_end", name, out_str, run_id, duration_ms))
-
-            handler = _StreamHandler()
+            # Model-call starts, tokens and tool events, on a queue the loop
+            # below drains. Only the agent node's model calls start a call or
+            # stream tokens (agent/responses_stream.py).
+            handler = ResponsesStreamHandler()
             cb_config = {
                 **config,
                 "callbacks": [handler],
@@ -1074,6 +1444,13 @@ async def responses(request: Request):
                                         "routing.cue": _cue_kind(latest_user_content)
                                         or "",
                                         "routing.requested": _requested or "",
+                                        # The untraced classifier call's time,
+                                        # so the turn's trace still shows it.
+                                        "routing.resolve_ms": (
+                                            _routing_ms
+                                            if _routing_ms is not None
+                                            else -1
+                                        ),
                                     }
                                 )
                             except Exception:
@@ -1141,18 +1518,18 @@ async def responses(request: Request):
                         # `guidelines_context` is preserved as a top-level
                         # inputs key for the Databricks Guidelines scorer.
                         try:
-                            final_response_text = ""
+                            from agent.finish import final_answer_text
+
                             result_obj = result_holder.get("result") or {}
                             msgs = (
                                 result_obj.get("messages", [])
                                 if isinstance(result_obj, dict)
                                 else []
                             )
-                            for m in reversed(msgs):
-                                content = getattr(m, "content", None)
-                                if isinstance(content, str) and content.strip():
-                                    final_response_text = content
-                                    break
+                            # The last AI message's text. Its content is a list
+                            # of blocks on the responses API, so a "last string
+                            # content" pick recorded a tool result instead.
+                            final_response_text = final_answer_text(msgs)
                             span.set_inputs(
                                 {
                                     "messages": [
@@ -1188,6 +1565,35 @@ async def responses(request: Request):
                                 _trace_io_err,
                                 extra=log_extra,
                             )
+
+                        # How the last model call ended, read from its
+                        # response_metadata: a capped finish must never look
+                        # like an empty "OK". Tagged on the trace, and
+                        # read below to emit the error or notice.
+                        try:
+                            from agent.finish import (
+                                TRACE_TAG,
+                                UNKNOWN,
+                                last_ai_finish_reason,
+                            )
+
+                            _result = result_holder.get("result") or {}
+                            _reason = (
+                                last_ai_finish_reason(
+                                    _result.get("messages"), cap=_turn_cap
+                                )
+                                if isinstance(_result, dict)
+                                else None
+                            ) or UNKNOWN
+                            result_holder["finish_reason"] = _reason
+                            span.set_attributes({TRACE_TAG: _reason})
+                            mlflow.update_current_trace(tags={TRACE_TAG: _reason})
+                        except Exception as _finish_err:
+                            logger.warning(
+                                "finish_reason_tag_skipped exc=%s",
+                                _finish_err,
+                                extra=log_extra,
+                            )
                 except Exception as e:
                     result_holder["error"] = e
                 finally:
@@ -1196,20 +1602,28 @@ async def responses(request: Request):
             worker = threading.Thread(target=_run_agent, daemon=True)
             worker.start()
 
-            emitted_any_token = False
+            from agent.finish import ResponsesText, finish_events
+
+            # Answer text only. On the responses API a token is a list of
+            # content blocks, and a reasoning block isn't text: it's not sent,
+            # and it doesn't count as an answer (agent/finish.py).
+            streamed = ResponsesText()
             loop = asyncio.get_event_loop()
             while True:
                 item = await loop.run_in_executor(None, handler.q.get)
                 if item is _SENTINEL:
                     break
                 kind = item[0]
-                if kind == "token":
-                    emitted_any_token = True
-                    yield (
-                        f"data: "
-                        f"{json.dumps({'type': 'token', 'content': item[1]})}"
-                        f"\n\n"
-                    )
+                if kind == "model_start":
+                    streamed.model_started()
+                elif kind == "token":
+                    text = streamed.text(item[1])
+                    if text:
+                        yield (
+                            f"data: "
+                            f"{json.dumps({'type': 'token', 'content': text})}"
+                            f"\n\n"
+                        )
                 elif kind == "tool_start":
                     # item = ("tool_start", name, input, run_id)
                     yield (
@@ -1257,7 +1671,17 @@ async def responses(request: Request):
 
             if "error" in result_holder:
                 raise result_holder["error"]
-            if not emitted_any_token:
+            # Cut short, or no answer: an `error` if the final model call streamed
+            # no text, else a notice after its text (agent/finish.py). Text a
+            # tool step streamed earlier isn't the answer. Never a silent "done".
+            closing_events = finish_events(
+                result_holder.get("finish_reason"), streamed.final_call_text
+            )
+            for closing_event in closing_events:
+                if closing_event["type"] == "error":
+                    closing_event = {**closing_event, "req_id": req_id}
+                yield f"data: {json.dumps(closing_event)}\n\n"
+            if not streamed.any_text and not closing_events:
                 yield (
                     f"data: "
                     f"{json.dumps({'type': 'token', 'content': 'I was unable to generate a response. Please try again.'})}"
@@ -1277,11 +1701,16 @@ async def responses(request: Request):
             except Exception:
                 new_msg_count = -1
                 tool_call_count = -1
+            from agent.finish import turn_status
+
             logger.info(
-                "agent_turn_end status=ok latency_ms=%d total_msgs=%d tool_calls=%d trace_id=%s",
+                "agent_turn_end status=%s latency_ms=%d total_msgs=%d tool_calls=%d "
+                "finish_reason=%s trace_id=%s",
+                turn_status(result_holder.get("finish_reason")),
                 latency_ms,
                 new_msg_count,
                 tool_call_count,
+                result_holder.get("finish_reason") or "-",
                 result_holder.get("trace_id") or "-",
                 extra=log_extra,
             )

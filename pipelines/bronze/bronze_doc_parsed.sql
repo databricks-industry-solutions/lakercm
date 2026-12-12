@@ -14,7 +14,15 @@
 --     app to also INSERT into bronze_uploads via SQL warehouse, so any file
 --     placed in the volume by another process was never ingested.
 --   - No SQL warehouse hop on the upload hot path.
---   - File-event-based discovery (managed checkpoint) — no full re-list.
+--   - The managed checkpoint records the files already read, so a run parses
+--     only new ones. Discovery still lists the directory, though: directory
+--     listing is Auto Loader's default, and every dev update logs
+--     AUTOLOADER_FILE_EVENTS_NOT_ENABLED ("Directory listing will be used to
+--     discover files"). File events need two things: file events enabled on
+--     the external location under the volume, and
+--     cloudFiles.useManagedFileEvents, which this read doesn't set. Prod's
+--     mode hasn't been read yet. Check its bronze event log for that advisory
+--     before the glob change is promoted.
 --
 -- ai_parse_document() runs OCR + layout extraction on the binary content.
 -- No model serving endpoint required — Databricks built-in Document AI.
@@ -78,7 +86,11 @@ SELECT
 FROM STREAM read_files(
   '${documents_input_volume_path}',
   format => 'binaryFile',
-  pathGlobFilter => '*.{pdf,png,jpg,jpeg,PDF,PNG,JPG,JPEG}',
+  -- One character class per letter, so a suffix in any case is read (scan.Pdf
+  -- too): the glob is matched case-sensitively. The loader's drop check
+  -- and the ingest poll use the same suffixes in any case;
+  -- scripts/tests/test_load_chunks_exit.py keeps the three in step.
+  pathGlobFilter => '*.{[pP][dD][fF],[pP][nN][gG],[jJ][pP][gG],[jJ][pP][eE][gG]}',
   includeExistingFiles => true,
   maxFilesPerTrigger => '50'                            -- bound the slow parse per micro-batch
 )

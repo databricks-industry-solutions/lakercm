@@ -4,10 +4,11 @@ LakeRCM Admin Auth
 Server-side check for workspace `admins` group membership.
 
 Identity comes from the X-Forwarded-Email header Databricks Apps injects.
-Group lookup uses the user's own OAuth token (X-Forwarded-Access-Token,
-enabled by `user_access_token_authorization` in app.yaml) and calls SCIM
-`/Me` — the only endpoint that reliably returns the caller's `groups` list
-without requiring the app SP to be a workspace admin.
+Group lookup uses the user's own OAuth token (X-Forwarded-Access-Token, which
+Databricks Apps forwards with the default identity scopes
+iam.current-user:read and iam.access-control:read) and calls SCIM `/Me` — the
+only endpoint that reliably returns the caller's `groups` list without
+requiring the app SP to be a workspace admin.
 
 Falls back to the app SP's `users.list(filter=...)` when no forwarded token
 is present (e.g. local dev) — this returns False for most users since the SP
@@ -67,7 +68,8 @@ def _check_via_sp(email: str) -> bool:
     if workspace_client is None:
         return False
     try:
-        safe = email.replace('"', '\\"')
+        # SCIM filter string: backslash first, then the quote (RFC 7644 3.4.2.2).
+        safe = email.replace("\\", "\\\\").replace('"', '\\"')
         users = list(
             workspace_client.users.list(
                 filter=f'userName eq "{safe}"',
